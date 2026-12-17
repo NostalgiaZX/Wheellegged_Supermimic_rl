@@ -1,0 +1,301 @@
+"""mjlab plane task for the wheel-leg robot (fudan plane port).
+
+Task: velocity (vx, wz) + base-height command, 100 Hz (dt 0.005 x decimation 2).
+Rewards: fudan plane ``LeggedRobotCfg.rewards.scales`` ported in ``rewards.py``.
+Observations (actor, 25 per frame, 5-frame history in mjlab term-major order):
+    base_ang_vel(3)*0.25, projected_gravity(3), command(3)*[2,0.25,5],
+    leg_joint_pos_rel(4), joint_vel(6)*0.05, actions(6)
+"""
+
+from __future__ import annotations
+
+from mjlab.envs import ManagerBasedRlEnvCfg
+from mjlab.envs import mdp
+from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.observation_manager import ObservationGroupCfg, ObservationTermCfg
+from mjlab.managers.reward_manager import RewardTermCfg
+from mjlab.managers.scene_entity_config import SceneEntityCfg
+from mjlab.managers.termination_manager import TerminationTermCfg
+from mjlab.scene import SceneCfg
+from mjlab.sim import MujocoCfg, SimulationCfg
+from mjlab.terrains import TerrainEntityCfg
+from mjlab.utils.noise import UniformNoiseCfg as Unoise
+from mjlab.viewer import ViewerConfig
+
+from envs.mdp import dr as wheelleg_dr
+from envs.mdp import observations as obs
+from envs.mdp import rewards as rw
+from envs.mdp.commands import WheelLegCommandCfg
+from envs.mdp.terminations import SustainedBadOrientation
+from envs.pd_action import WheelLegPDActionCfg
+from envs.robot_cfg import (
+  ACTION_JOINT_NAMES,
+  DEFAULT_BASE_HEIGHT,
+  LEG_JOINT_NAMES,
+  ROBOT_NAME,
+  get_robot_cfg,
+)
+
+COMMAND_NAME = "wheelleg_cmd"
+ACTION_NAME = "wheelleg_pd"
+
+# Camera/world body name for the camera origin.
+BASE_BODY = "base_Link_del"
+
+
+def _actor_terms() -> dict[str, ObservationTermCfg]:
+  # Fudan noise is applied after scaling; mjlab noise is applied before scaling,
+  # so the raw noise widths below are multiplied by the obs scale.
+  # (ang_vel: 0.2*0.25, gravity: 0.05, dof_pos: 0.02*1.0,
+  #  dof_vel: 1.5*0.05)
+  return {
+    "base_ang_vel": ObservationTermCfg(
+      func=mdp.builtin_sensor,
+      params={"sensor_name": f"{ROBOT_NAME}/imu_ang_vel"},
+      noise=Unoise(n_min=-0.2, n_max=0.2),
+      scale=0.25,
+    ),
+    "projected_gravity": ObservationTermCfg(
+      func=mdp.projected_gravity,
+      noise=Unoise(n_min=-0.05, n_max=0.05),
+    ),
+    "command": ObservationTermCfg(
+      func=mdp.generated_commands,
+      params={"command_name": COMMAND_NAME},
+      scale=(2.0, 0.25, 5.0),
+    ),
+    "joint_pos": ObservationTermCfg(
+      func=mdp.joint_pos_rel,
+      params={
+        "asset_cfg": SceneEntityCfg(
+          ROBOT_NAME, joint_names=LEG_JOINT_NAMES, preserve_order=True
+        )
+      },
+      noise=Unoise(n_min=-0.02, n_max=0.02),
+    ),
+    "joint_vel": ObservationTermCfg(
+      func=mdp.joint_vel_rel,
+      params={
+        "asset_cfg": SceneEntityCfg(
+          ROBOT_NAME, joint_names=ACTION_JOINT_NAMES, preserve_order=True
+        )
+      },
+      noise=Unoise(n_min=-1.5, n_max=1.5),
+      scale=0.05,
+    ),
+    "actions": ObservationTermCfg(func=mdp.last_action),
+  }
+
+
+def _critic_terms() -> dict[str, ObservationTermCfg]:
+  # Fudan's privileged obs starts with base_lin_vel (scaled by 2.0), followed by
+  # the current actor obs and extra physics terms.  Keeping base_lin_vel first
+  # lets the latent-encoder auxiliary loss use critic_obs[:, :3] as target.
+  terms: dict[str, ObservationTermCfg] = {
+      "base_lin_vel": ObservationTermCfg(func=mdp.base_lin_vel, scale=2.0)
+  }
+  terms.update(_actor_terms())
+  terms["joint_acc"] = ObservationTermCfg(
+      func=obs.joint_acc,
+      params={
+        "asset_cfg": SceneEntityCfg(
+          ROBOT_NAME, joint_names=ACTION_JOINT_NAMES, preserve_order=True
+        )
+      },
+      scale=0.0025,
+  )
+  terms["pd_torques"] = ObservationTermCfg(
+      func=obs.pd_torques, params={"action_name": ACTION_NAME}, scale=0.05
+  )
+  terms["root_height"] = ObservationTermCfg(func=obs.root_height)
+  return terms
+
+
+def _reward_term(func, weight: float, **params) -> RewardTermCfg:
+  return RewardTermCfg(
+      func=rw.clipped(func, weight, clip=1.0),
+      weight=weight,
+      params=params,
+  )
+
+
+def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+  """Create the fudan-plane-derived mjlab environment configuration."""
+  robot = get_robot_cfg()
+  leg_cfg = SceneEntityCfg(ROBOT_NAME, joint_names=LEG_JOINT_NAMES, preserve_order=True)
+  active_cfg = SceneEntityCfg(
+      ROBOT_NAME, joint_names=ACTION_JOINT_NAMES, preserve_order=True
+  )
+
+  observations = {
+    # Shape (num_envs, 5, 25): chronological history (oldest -> newest), frame-major.
+    # The newest frame is the current actor observation; the flattened 125-D
+    # history feeds Fudan's latent encoder and the current 25-D frame feeds the
+    # actor MLP.
+    "actor": ObservationGroupCfg(
+      terms=_actor_terms(),
+      concatenate_terms=True,
+      enable_corruption=not play,
+      history_length=5,
+      flatten_history_dim=False,
+    ),
+    # Fudan's privileged critic observation is a single frame (base_lin_vel first).
+    "critic": ObservationGroupCfg(
+      terms=_critic_terms(),
+      concatenate_terms=True,
+      enable_corruption=False,
+    ),
+  }
+
+  rewards = {
+    "tracking_lin_vel": _reward_term(
+      rw.tracking_lin_vel, 1.0, command_name=COMMAND_NAME
+    ),
+    "tracking_lin_vel_enhance": _reward_term(
+      rw.tracking_lin_vel_enhance, 1.0, command_name=COMMAND_NAME
+    ),
+    "tracking_ang_vel": _reward_term(
+      rw.tracking_ang_vel, 1.0, command_name=COMMAND_NAME
+    ),
+    "tracking_ang_vel_enhance": _reward_term(
+      rw.tracking_ang_vel_enhance, 1.0, command_name=COMMAND_NAME
+    ),
+    "base_height": _reward_term(rw.base_height, 1.0, command_name=COMMAND_NAME),
+    "nominal_state": _reward_term(rw.nominal_state, -1.0, asset_cfg=leg_cfg),
+    "lin_vel_z": _reward_term(rw.lin_vel_z, -1.0),
+    "ang_vel_xy": _reward_term(rw.ang_vel_xy, -0.20),
+    "orientation": _reward_term(rw.orientation, -100.0),
+    "dof_vel": _reward_term(rw.dof_vel, -5e-5, asset_cfg=leg_cfg),
+    "dof_acc": _reward_term(rw.dof_acc, -2.5e-7, asset_cfg=active_cfg),
+    "torques": _reward_term(rw.torques, -1e-4, action_name=ACTION_NAME),
+    "action_rate": _reward_term(rw.action_rate, -0.01),
+    "action_smooth": _reward_term(rw.action_smooth, -0.01),
+    "collision": _reward_term(rw.collision, -1.0),
+    "dof_pos_limits": _reward_term(rw.dof_pos_limits, -1.0, asset_cfg=leg_cfg),
+  }
+
+  events = {
+    "reset_base": EventTermCfg(
+      func=mdp.reset_root_state_uniform,
+      mode="reset",
+      params={
+        "pose_range": {"x": (0.0, 0.0), "y": (0.0, 0.0), "z": (0.0, 0.0)},
+        "velocity_range": {},
+      },
+    ),
+    "reset_robot_joints": EventTermCfg(
+      func=mdp.reset_joints_by_offset,
+      mode="reset",
+      params={
+        "position_range": (0.0, 0.0),
+        "velocity_range": (0.0, 0.0),
+        "asset_cfg": SceneEntityCfg(ROBOT_NAME, joint_names=(".*",)),
+      },
+    ),
+    "base_com": EventTermCfg(
+      mode="startup",
+      func=mdp.dr.body_com_offset,
+      params={
+        "asset_cfg": SceneEntityCfg(ROBOT_NAME, body_names=(BASE_BODY,)),
+        "operation": "add",
+        "ranges": {0: (-0.02, 0.02), 1: (-0.02, 0.02), 2: (-0.02, 0.02)},
+      },
+    ),
+    "wheel_friction": EventTermCfg(
+      mode="startup",
+      func=mdp.dr.geom_friction,
+      params={
+        "asset_cfg": SceneEntityCfg(ROBOT_NAME, geom_names=".*_geom"),
+        "operation": "abs",
+        "ranges": (0.6, 1.4),
+        "shared_random": True,
+      },
+    ),
+    "geom_restitution": EventTermCfg(
+      mode="startup",
+      func=wheelleg_dr.geom_restitution,
+      params={
+        "asset_cfg": SceneEntityCfg(ROBOT_NAME, geom_names=".*_geom"),
+        "restitution_range": (0.6, 1.0),
+      },
+    ),
+    "base_mass_inertia": EventTermCfg(
+      mode="startup",
+      func=wheelleg_dr.body_mass_inertia,
+      params={
+        "asset_cfg": SceneEntityCfg(ROBOT_NAME, body_names=(".*",)),
+        "added_mass_range": (-1.0, 2.0),
+        "inertia_range": (0.9, 1.1),
+      },
+    ),
+  }
+
+  terminations = {
+    "time_out": TerminationTermCfg(func=mdp.time_out, time_out=True),
+    "bad_orientation": TerminationTermCfg(
+      func=SustainedBadOrientation,
+      params={"gravity_z_threshold": -0.1, "fail_time_s": 1.0},
+    ),
+    "nan": TerminationTermCfg(func=mdp.nan_detection),
+  }
+
+  return ManagerBasedRlEnvCfg(
+    scene=SceneCfg(
+      terrain=TerrainEntityCfg(terrain_type="plane", env_spacing=2.0),
+      entities={ROBOT_NAME: robot},
+      sensors=(),
+      num_envs=1,
+      extent=2.0,
+    ),
+    observations=observations,
+    actions={
+      ACTION_NAME: WheelLegPDActionCfg(
+        entity_name=ROBOT_NAME,
+        # Fudan plane DR: Kp/Kd/torque/default pose randomized per env; action
+        # delay is supported but off by default (same as fudan plane config).
+        randomize_kp=True,
+        kp_scale_range=(0.95, 1.05),
+        randomize_kd=True,
+        kd_scale_range=(0.95, 1.05),
+        randomize_torque=True,
+        torque_scale_range=(0.95, 1.05),
+        randomize_default_pos=True,
+        default_pos_range=(-0.03, 0.03),
+        randomize_action_delay=False,
+        delay_ms_range=(0.0, 10.0),
+      ),
+    },
+    commands={
+      COMMAND_NAME: WheelLegCommandCfg(
+        entity_name=ROBOT_NAME,
+        resampling_time_range=(5.0, 5.0),
+        lin_vel_x_range=(-2.0, 2.0),
+        ang_vel_z_range=(-2.0, 2.0),
+        height_range=(0.10, 0.20),
+      )
+    },
+    events=events,
+    rewards=rewards,
+    terminations=terminations,
+    viewer=ViewerConfig(
+      origin_type=ViewerConfig.OriginType.ASSET_BODY,
+      entity_name=ROBOT_NAME,
+      body_name=BASE_BODY,
+      distance=3.0,
+      elevation=-5.0,
+      azimuth=90.0,
+    ),
+    sim=SimulationCfg(
+      nconmax=50,
+      njmax=500,
+      mujoco=MujocoCfg(
+        timestep=0.005,
+        solver="newton",
+        iterations=100,
+        tolerance=1e-8,
+        ls_iterations=50,
+      ),
+    ),
+    decimation=2,
+    episode_length_s=20.0,
+  )

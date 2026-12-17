@@ -1,0 +1,31 @@
+# Training outputs and logs
+logs/
+wandb/
+MUJOCO_LOG.TXT
+*.log
+
+# Model checkpoints / exported policies
+*.pt
+*.onnx
+
+# Local caches (keep empty marker directories for portable compose mounts)
+.cache/**
+!.cache/.gitkeep
+!.cache/warp/
+!.cache/warp/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editors / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~

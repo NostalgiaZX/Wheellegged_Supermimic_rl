@@ -1,0 +1,97 @@
+name: wheellegged-supermimic-rl
+
+x-common: &common
+  image: wheellegged-supermimic-rl:latest
+  user: "${USER_UID:-1000}:${USER_GID:-1000}"
+  working_dir: /workspace/wheellegged_supermimic_rl
+  environment:
+    PYTHONPATH: /workspace/wheellegged_supermimic_rl
+    SUPERMIMIC_BANNER: "0"
+    MUJOCO_GL: egl
+    NVIDIA_VISIBLE_DEVICES: all
+    NVIDIA_DRIVER_CAPABILITIES: compute,utility,graphics
+    WANDB_MODE: ${WANDB_MODE:-offline}
+    WANDB_API_KEY: ${WANDB_API_KEY:-}
+    WANDB_DIR: /workspace/.cache/wandb
+    WANDB_START_METHOD: thread
+    PYTHONUNBUFFERED: "1"
+    HF_HOME: /workspace/.cache/huggingface
+    TORCH_HOME: /workspace/.cache/torch
+  volumes:
+    # This project (code + resources) is mounted, never baked into the image.
+    - .:/workspace/wheellegged_supermimic_rl
+    # The base image already contains /workspace/mjlab_research and
+    # /workspace/supermimic (verified identical to the development checkouts).
+    # Do not mount host absolute paths here, so this compose file is portable.
+    # Persistent caches (wandb offline, HF, torch, Warp JIT), relative to this repo.
+    - ./.cache:/workspace/.cache
+    - ./.cache/warp:/home/ubuntu/.cache/warp
+  shm_size: 16gb
+  ipc: host
+  ulimits:
+    memlock: -1
+    stack: 67108864
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+  # Interactive shell: docker compose run --rm shell
+  shell:
+    <<: *common
+    container_name: wheelleg-shell
+    stdin_open: true
+    tty: true
+    command: bash
+
+  # Smoke-test both registered tasks (PPO + SuperMimic).
+  smoke:
+    <<: *common
+    container_name: wheelleg-smoke
+    restart: "no"
+    command: python scripts/smoke_test.py
+
+  # PPO / mjlab velocity training (fudan plane port).
+  ppo:
+    <<: *common
+    container_name: wheelleg-ppo
+    restart: "no"
+    command: >
+      python scripts/train_ppo.py ${TASK:-Mjlab-Velocity-Flat-WheelLeg}
+      --env.scene.num-envs ${NUM_ENVS:-1024}
+      --agent.max-iterations ${MAX_ITERS:-5000}
+      --agent.save-interval ${SAVE_INTERVAL:-100}
+      --agent.run-name ${RUN_NAME:-wheelleg-ppo}
+
+  # PPO viewer + manual WSAD/JK teleop (Viser on http://localhost:8080).
+  play:
+    <<: *common
+    container_name: wheelleg-play
+    stdin_open: true
+    tty: true
+    ports:
+      - "8080:8080"
+    command: >
+      python scripts/play_ppo.py
+      --task ${TASK:-Mjlab-Velocity-Flat-WheelLeg}
+      --checkpoint-file ${CHECKPOINT_FILE:-latest}
+      --num-envs ${PLAY_NUM_ENVS:-1}
+      --viewer ${PLAY_VIEWER:-viser}
+
+  # SuperMimic GenCoord world-model training.
+  supermimic:
+    <<: *common
+    container_name: wheelleg-supermimic
+    restart: "no"
+    command: >
+      python scripts/train_supermimic.py ${SM_TASK:-Supermimic-GenCoord-WheelLeg}
+      --num-envs ${SM_NUM_ENVS:-64}
+      --motion-file ${MOTION_FILE:-/workspace/wheellegged_supermimic_rl/resources/motions/wheelleg_standing_100fps.npz}
+      --runner.run-name ${SM_RUN_NAME:-wheelleg-sm}
+      --runner.max-iterations ${SM_MAX_ITERS:-2000}
+      --runner.save-interval ${SM_SAVE_INTERVAL:-1000}
+      --runner.log-interval ${SM_LOG_INTERVAL:-10}

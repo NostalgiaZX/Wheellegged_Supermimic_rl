@@ -104,6 +104,11 @@ class WheelLegPDAction(ActionTerm):
     self._raw_actions = torch.zeros(
       self.num_envs, self._dim, device=self.device, dtype=torch.float
     )
+    # Two previous policy actions, ordered [t-1, t-2].  This mirrors Fudan's
+    # ``last_actions[:, :, 0:2]`` privileged-observation terms.
+    self._previous_actions = torch.zeros(
+      self.num_envs, 2, self._dim, device=self.device, dtype=torch.float
+    )
     self._default_joint_pos = self._entity.data.default_joint_pos[
       :, self._joint_ids
     ].clone()
@@ -235,6 +240,16 @@ class WheelLegPDAction(ActionTerm):
     return self._torques
 
   @property
+  def previous_actions(self) -> torch.Tensor:
+    """Previous two raw actions: (num_envs, 2, 6), [t-1, t-2]."""
+    return self._previous_actions
+
+  @property
+  def default_pos_offset(self) -> torch.Tensor:
+    """Randomized default-pose offset, shape (num_envs, 6)."""
+    return self._default_pos - self._default_joint_pos
+
+  @property
   def position_targets(self) -> torch.Tensor:
     return self._pos_target
 
@@ -252,6 +267,10 @@ class WheelLegPDAction(ActionTerm):
     return pos_target, vel_target
 
   def process_actions(self, actions: torch.Tensor) -> None:
+    # Shift before installing the new action: at observation time after the
+    # step, slot 0 is A_{t-1} and slot 1 is A_{t-2} (Fudan last_actions).
+    self._previous_actions[:, 1].copy_(self._previous_actions[:, 0])
+    self._previous_actions[:, 0].copy_(self._raw_actions)
     self._raw_actions[:] = actions
     self._pos_target, self._vel_target = self._make_targets(actions)
 
@@ -291,6 +310,7 @@ class WheelLegPDAction(ActionTerm):
     if env_ids is None:
       env_ids = slice(None)
     self._raw_actions[env_ids] = 0.0
+    self._previous_actions[env_ids] = 0.0
     self._pos_target[env_ids] = self._default_pos[env_ids]
     self._vel_target[env_ids] = 0.0
     self._torques[env_ids] = 0.0

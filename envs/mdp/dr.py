@@ -20,6 +20,15 @@ from mjlab.managers.scene_entity_config import SceneEntityCfg
 _DEFAULT_ASSET_CFG = SceneEntityCfg("robot")
 
 
+def _dr_meta(env) -> dict:
+  """Per-env randomization metadata exposed to privileged observations."""
+  meta = getattr(env, "_wheelleg_dr", None)
+  if meta is None:
+    meta = {}
+    env._wheelleg_dr = meta
+  return meta
+
+
 def _env_ids(env, env_ids: torch.Tensor | None) -> torch.Tensor:
   if env_ids is None:
     return torch.arange(env.num_envs, device=env.device, dtype=torch.long)
@@ -50,6 +59,12 @@ def geom_restitution(
   log_e = torch.log(e)
   zeta = -log_e / torch.sqrt(math.pi**2 + log_e**2)
   zeta = torch.clamp(zeta, min=0.02, max=1.0)
+  meta = _dr_meta(env)
+  if "restitution" not in meta:
+    meta["restitution"] = torch.zeros(
+        env.num_envs, device=env.device, dtype=torch.float
+    )
+  meta["restitution"][ids] = e
 
   solref = env.sim.model.geom_solref  # (nworld, ngeom, 2)
   solref[ids[:, None], geom_ids[None, :], 1] = zeta[:, None]
@@ -77,6 +92,14 @@ def body_mass_inertia(
     base_global = int(asset.indexing.body_ids[base_local])
     lo, hi = added_mass_range
     mass[ids, base_global] += torch.rand(len(ids), device=env.device) * (hi - lo) + lo
+    # Fudan's privileged obs uses the base mass after the base-mass addition,
+    # before the inertia/mass scaling applied below.
+    meta = _dr_meta(env)
+    if "base_mass" not in meta:
+      meta["base_mass"] = torch.zeros(
+          env.num_envs, device=env.device, dtype=torch.float
+      )
+    meta["base_mass"][ids] = mass[ids, base_global].clone()
 
   # Fudan: every body mass and (diagonal) inertia *= uniform(inertia_range).
   lo, hi = inertia_range

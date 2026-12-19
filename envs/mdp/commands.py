@@ -20,9 +20,9 @@ from mjlab.managers.command_manager import CommandTerm, CommandTermCfg
 @dataclass(kw_only=True)
 class WheelLegCommandCfg(CommandTermCfg):
   entity_name: str = "robot"
-  lin_vel_x_range: tuple[float, float] = (-2.0, 2.0)
-  ang_vel_z_range: tuple[float, float] = (-2.0, 2.0)
-  height_range: tuple[float, float] = (0.10, 0.20)
+  lin_vel_x_range: tuple[float, float] = (-3.5, 3.5)
+  ang_vel_z_range: tuple[float, float] = (-3.5, 3.5)
+  height_range: tuple[float, float] = (0.10, 0.25)
   rel_standing_envs: float = 0.0
   # When True, commands are not randomly resampled (play / manual teleop).
   manual_control: bool = False

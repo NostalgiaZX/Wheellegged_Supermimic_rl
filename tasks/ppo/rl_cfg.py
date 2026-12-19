@@ -74,6 +74,8 @@ def wheelleg_ppo_runner_cfg() -> RslRlOnPolicyRunnerCfg:
       desired_kl=0.005,
       max_grad_norm=1.0,
       optimizer="adam",
+      clip_actions=100.0,
+      clip_observations=100.0,
       extra_learning_rate=1.0e-3,
     ),
     experiment_name="wheelleg_plane",

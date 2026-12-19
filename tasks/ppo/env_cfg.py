@@ -42,6 +42,10 @@ from envs.robot_cfg import (
 COMMAND_NAME = "wheelleg_cmd"
 ACTION_NAME = "wheelleg_pd"
 
+# Fudan's normalization.clip_observations = 100. mjlab clips per observation
+# term (before scale), so apply the same ±100 bound to every term.
+OBS_CLIP = (-100.0, 100.0)
+
 # Camera/world body name for the camera origin.
 BASE_BODY = "base_Link_del"
 
@@ -57,15 +61,18 @@ def _actor_terms() -> dict[str, ObservationTermCfg]:
       params={"sensor_name": f"{ROBOT_NAME}/imu_ang_vel"},
       noise=Unoise(n_min=-0.2, n_max=0.2),
       scale=0.25,
+      clip=OBS_CLIP,
     ),
     "projected_gravity": ObservationTermCfg(
       func=mdp.projected_gravity,
       noise=Unoise(n_min=-0.05, n_max=0.05),
+      clip=OBS_CLIP,
     ),
     "command": ObservationTermCfg(
       func=mdp.generated_commands,
       params={"command_name": COMMAND_NAME},
       scale=(2.0, 0.25, 5.0),
+      clip=OBS_CLIP,
     ),
     "joint_pos": ObservationTermCfg(
       func=mdp.joint_pos_rel,
@@ -75,6 +82,7 @@ def _actor_terms() -> dict[str, ObservationTermCfg]:
         )
       },
       noise=Unoise(n_min=-0.02, n_max=0.02),
+      clip=OBS_CLIP,
     ),
     "joint_vel": ObservationTermCfg(
       func=mdp.joint_vel_rel,
@@ -85,8 +93,9 @@ def _actor_terms() -> dict[str, ObservationTermCfg]:
       },
       noise=Unoise(n_min=-1.5, n_max=1.5),
       scale=0.05,
+      clip=OBS_CLIP,
     ),
-    "actions": ObservationTermCfg(func=mdp.last_action),
+    "actions": ObservationTermCfg(func=mdp.last_action, clip=OBS_CLIP),
   }
 
 
@@ -96,11 +105,15 @@ def _critic_terms() -> dict[str, ObservationTermCfg]:
   # lets the latent-encoder auxiliary loss use critic_obs[:, :3] as target.
   # Total below is 3 + 25 + 12 + 6 + 77 + 6 + 1 + 3 + 6 + 1 + 1 = 141.
   terms: dict[str, ObservationTermCfg] = {
-      "base_lin_vel": ObservationTermCfg(func=mdp.base_lin_vel, scale=2.0)
+      "base_lin_vel": ObservationTermCfg(
+          func=mdp.base_lin_vel, scale=2.0, clip=OBS_CLIP
+      )
   }
   terms.update(_actor_terms())
   terms["last_actions"] = ObservationTermCfg(
-      func=obs.previous_actions, params={"action_name": ACTION_NAME}
+      func=obs.previous_actions,
+      params={"action_name": ACTION_NAME},
+      clip=OBS_CLIP,
   )
   terms["joint_acc"] = ObservationTermCfg(
       func=obs.joint_acc,
@@ -110,12 +123,16 @@ def _critic_terms() -> dict[str, ObservationTermCfg]:
         )
       },
       scale=0.0025,
+      clip=OBS_CLIP,
   )
   terms["heights"] = ObservationTermCfg(
-      func=obs.contact_heights, scale=5.0
+      func=obs.contact_heights, scale=5.0, clip=OBS_CLIP
   )
   terms["pd_torques"] = ObservationTermCfg(
-      func=obs.pd_torques, params={"action_name": ACTION_NAME}, scale=0.05
+      func=obs.pd_torques,
+      params={"action_name": ACTION_NAME},
+      scale=0.05,
+      clip=OBS_CLIP,
   )
   terms["base_mass"] = ObservationTermCfg(
       func=obs.base_mass_centered,
@@ -124,6 +141,7 @@ def _critic_terms() -> dict[str, ObservationTermCfg]:
           ROBOT_NAME, body_names=(BASE_BODY,)
         )
       },
+      clip=OBS_CLIP,
   )
   terms["base_com"] = ObservationTermCfg(
       func=obs.base_com_offset,
@@ -132,9 +150,12 @@ def _critic_terms() -> dict[str, ObservationTermCfg]:
           ROBOT_NAME, body_names=(BASE_BODY,)
         )
       },
+      clip=OBS_CLIP,
   )
   terms["default_joint_pos"] = ObservationTermCfg(
-      func=obs.default_dof_pos_offset, params={"action_name": ACTION_NAME}
+      func=obs.default_dof_pos_offset,
+      params={"action_name": ACTION_NAME},
+      clip=OBS_CLIP,
   )
   terms["friction"] = ObservationTermCfg(
       func=obs.friction_coef,
@@ -143,6 +164,7 @@ def _critic_terms() -> dict[str, ObservationTermCfg]:
           ROBOT_NAME, geom_names=".*_geom"
         )
       },
+      clip=OBS_CLIP,
   )
   terms["restitution"] = ObservationTermCfg(
       func=obs.restitution_coef,
@@ -151,6 +173,7 @@ def _critic_terms() -> dict[str, ObservationTermCfg]:
           ROBOT_NAME, geom_names=".*_geom"
         )
       },
+      clip=OBS_CLIP,
   )
   return terms
 

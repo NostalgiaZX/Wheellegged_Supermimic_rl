@@ -5,6 +5,9 @@ Rewards: fudan plane ``LeggedRobotCfg.rewards.scales`` ported in ``rewards.py``.
 Observations (actor, 25 per frame, 5-frame history in mjlab term-major order):
     base_ang_vel(3)*0.25, projected_gravity(3), command(3)*[2,0.25,5],
     leg_joint_pos_rel(4), joint_vel(6)*0.05, actions(6)
+Privileged critic: 141-D single frame matching Fudan's privileged observation
+    (base_lin_vel, actor obs, last two actions, joint_acc, 77 heights,
+    torques, base mass, base COM, default-pose offset, friction, restitution).
 """
 
 from __future__ import annotations
@@ -91,10 +94,14 @@ def _critic_terms() -> dict[str, ObservationTermCfg]:
   # Fudan's privileged obs starts with base_lin_vel (scaled by 2.0), followed by
   # the current actor obs and extra physics terms.  Keeping base_lin_vel first
   # lets the latent-encoder auxiliary loss use critic_obs[:, :3] as target.
+  # Total below is 3 + 25 + 12 + 6 + 77 + 6 + 1 + 3 + 6 + 1 + 1 = 141.
   terms: dict[str, ObservationTermCfg] = {
       "base_lin_vel": ObservationTermCfg(func=mdp.base_lin_vel, scale=2.0)
   }
   terms.update(_actor_terms())
+  terms["last_actions"] = ObservationTermCfg(
+      func=obs.previous_actions, params={"action_name": ACTION_NAME}
+  )
   terms["joint_acc"] = ObservationTermCfg(
       func=obs.joint_acc,
       params={
@@ -104,16 +111,55 @@ def _critic_terms() -> dict[str, ObservationTermCfg]:
       },
       scale=0.0025,
   )
+  terms["heights"] = ObservationTermCfg(
+      func=obs.contact_heights, scale=5.0
+  )
   terms["pd_torques"] = ObservationTermCfg(
       func=obs.pd_torques, params={"action_name": ACTION_NAME}, scale=0.05
   )
-  terms["root_height"] = ObservationTermCfg(func=obs.root_height)
+  terms["base_mass"] = ObservationTermCfg(
+      func=obs.base_mass_centered,
+      params={
+        "asset_cfg": SceneEntityCfg(
+          ROBOT_NAME, body_names=(BASE_BODY,)
+        )
+      },
+  )
+  terms["base_com"] = ObservationTermCfg(
+      func=obs.base_com_offset,
+      params={
+        "asset_cfg": SceneEntityCfg(
+          ROBOT_NAME, body_names=(BASE_BODY,)
+        )
+      },
+  )
+  terms["default_joint_pos"] = ObservationTermCfg(
+      func=obs.default_dof_pos_offset, params={"action_name": ACTION_NAME}
+  )
+  terms["friction"] = ObservationTermCfg(
+      func=obs.friction_coef,
+      params={
+        "asset_cfg": SceneEntityCfg(
+          ROBOT_NAME, geom_names=".*_geom"
+        )
+      },
+  )
+  terms["restitution"] = ObservationTermCfg(
+      func=obs.restitution_coef,
+      params={
+        "asset_cfg": SceneEntityCfg(
+          ROBOT_NAME, geom_names=".*_geom"
+        )
+      },
+  )
   return terms
 
 
-def _reward_term(func, weight: float, **params) -> RewardTermCfg:
+def _reward_term(
+    func, weight: float, clip: float = 1.0, **params
+) -> RewardTermCfg:
   return RewardTermCfg(
-      func=rw.clipped(func, weight, clip=1.0),
+      func=rw.clipped(func, weight, clip=clip),
       weight=weight,
       params=params,
   )
@@ -138,12 +184,17 @@ def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       enable_corruption=not play,
       history_length=5,
       flatten_history_dim=False,
+      # Diagnose the source term on transient non-finite values instead of
+      # aborting an entire long PPO run with a generic rsl_rl check_nan error.
+      # The observation manager logs the term/env ids and sanitizes the value.
+      nan_policy="warn",
     ),
     # Fudan's privileged critic observation is a single frame (base_lin_vel first).
     "critic": ObservationGroupCfg(
       terms=_critic_terms(),
       concatenate_terms=True,
       enable_corruption=False,
+      nan_policy="warn",
     ),
   }
 
@@ -164,7 +215,7 @@ def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     "nominal_state": _reward_term(rw.nominal_state, -1.0, asset_cfg=leg_cfg),
     "lin_vel_z": _reward_term(rw.lin_vel_z, -1.0),
     "ang_vel_xy": _reward_term(rw.ang_vel_xy, -0.20),
-    "orientation": _reward_term(rw.orientation, -100.0),
+    "orientation": _reward_term(rw.orientation, -100.0, clip=2.0),
     "dof_vel": _reward_term(rw.dof_vel, -5e-5, asset_cfg=leg_cfg),
     "dof_acc": _reward_term(rw.dof_acc, -2.5e-7, asset_cfg=active_cfg),
     "torques": _reward_term(rw.torques, -1e-4, action_name=ACTION_NAME),
@@ -269,9 +320,9 @@ def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       COMMAND_NAME: WheelLegCommandCfg(
         entity_name=ROBOT_NAME,
         resampling_time_range=(5.0, 5.0),
-        lin_vel_x_range=(-2.0, 2.0),
-        ang_vel_z_range=(-2.0, 2.0),
-        height_range=(0.10, 0.20),
+        lin_vel_x_range=(-4.0, 4.0),
+        ang_vel_z_range=(-4.0, 4.0),
+        height_range=(0.10, 0.25),
       )
     },
     events=events,
@@ -286,8 +337,11 @@ def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       azimuth=90.0,
     ),
     sim=SimulationCfg(
-      nconmax=50,
-      njmax=500,
+      # The closed-chain wheel-leg can produce >50 robot-ground contacts when
+      # tilted or lying on the ground during play.  MuJoCo Warp then reports
+      # "narrowphase overflow"; raise the contact/constraint capacities.
+      nconmax=200,
+      njmax=1000,
       mujoco=MujocoCfg(
         timestep=0.005,
         solver="newton",

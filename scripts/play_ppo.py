@@ -82,19 +82,45 @@ TELEOP_HTML = r"""<!doctype html>
         if (pending) { pending = false; send(); }
       });
   }
-  window.addEventListener("keydown", (e) => {
+  function isFormElement(el) {
+    if (!el) return false;
+    const tag = (el.tagName || "").toLowerCase();
+    return tag === "input" || tag === "textarea" || tag === "select" ||
+           el.isContentEditable;
+  }
+  function onKeyDown(e) {
     if (!map.has(e.code)) return;
+    if (isFormElement(e.target)) return;
+    // Capture on the parent page too, so Viser's built-in WASD camera
+    // shortcuts cannot steal these keys when the 3D canvas has focus.
     e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
     if (!held.has(e.code)) { held.add(e.code); show(); send(); }
-  });
-  window.addEventListener("keyup", (e) => {
+  }
+  function onKeyUp(e) {
     if (!map.has(e.code)) return;
     e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
     if (held.delete(e.code)) { show(); send(); }
-  });
-  window.addEventListener("blur", () => {
+  }
+  function clearHeld() {
     if (held.size) { held.clear(); show(); send(); }
-  });
+  }
+  function attachKeyboard(doc, win) {
+    doc.addEventListener("keydown", onKeyDown, true);
+    doc.addEventListener("keyup", onKeyUp, true);
+    win.addEventListener("blur", clearHeld);
+  }
+  attachKeyboard(document, window);
+  try {
+    if (window.parent && window.parent !== window && window.parent.document) {
+      attachKeyboard(window.parent.document, window.parent);
+    }
+  } catch (e) {
+    // Cross-origin fallback: clicking this panel still focuses the iframe.
+  }
   window.addEventListener("pointerdown", () => window.focus());
   window.addEventListener("pagehide", () => {
     navigator.sendBeacon("/key?d=");
@@ -146,7 +172,7 @@ class TeleopState:
       if lower:
         self.height = max(0.10, self.height - self.height_rate * dt)
       elif raise_:
-        self.height = min(0.20, self.height + self.height_rate * dt)
+        self.height = min(0.25, self.height + self.height_rate * dt)
       height = self.height
     return vx, wz, height
 
@@ -267,7 +293,7 @@ def main() -> None:
   parser.add_argument("--viewer", choices=["viser", "native"], default="viser")
   parser.add_argument("--device", default=None)
   parser.add_argument("--no-terminations", action="store_true")
-  parser.add_argument("--lin-vel", type=float, default=0.5, help="W/S speed m/s")
+  parser.add_argument("--lin-vel", type=float, default=3.0, help="W/S speed m/s")
   parser.add_argument("--yaw-vel", type=float, default=0.5, help="A/D yaw rate rad/s")
   parser.add_argument("--height-rate", type=float, default=0.10, help="J/K height rate m/s")
   args = parser.parse_args()

@@ -1,6 +1,6 @@
 """Plane-task rewards ported from ``fudan_rl_wheel_leg/plane``.
 
-Reward scales (``base/legged_robot_config.py:LeggedRobotCfg.rewards.scales``)::
+Original Fudan reward scales (current task weights are in ``tasks/ppo/env_cfg.py``)::
 
     tracking_lin_vel             1.0
     tracking_lin_vel_enhance     1.0
@@ -45,7 +45,6 @@ ACTIVE_JOINTS = (
 )
 
 DEFAULT_TRACKING_SIGMA = 0.25
-BASE_HEIGHT_SIGMA = 0.001
 NOMINAL_L1 = 0.175
 NOMINAL_L2 = 0.208
 
@@ -119,16 +118,66 @@ def tracking_ang_vel_enhance(
   return torch.exp(-torch.square(cmd[:, 1] - wz) / sigma / 10.0) - 1.0
 
 
+def _velocity_error_improvement(
+    target: torch.Tensor, actual: torch.Tensor, smooth: float = 0.25
+) -> torch.Tensor:
+  """Smoothed absolute-error improvement over standing still for this command."""
+  still_error = torch.sqrt(target.square() + smooth**2)
+  actual_error = torch.sqrt((target - actual).square() + smooth**2)
+  return still_error - actual_error
+
+
+def tracking_lin_vel_progress(
+    env,
+    command_name: str = "wheelleg_cmd",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  target = _cmd(env, command_name)[:, 0]
+  vx = _robot(env, asset_cfg).data.root_link_lin_vel_b[:, 0]
+  return _velocity_error_improvement(target, vx)
+
+
+def tracking_ang_vel_progress(
+    env,
+    command_name: str = "wheelleg_cmd",
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  target = _cmd(env, command_name)[:, 1]
+  wz = _robot(env, asset_cfg).data.root_link_ang_vel_b[:, 2]
+  return _velocity_error_improvement(target, wz)
+
+
 def base_height(
     env,
     command_name: str = "wheelleg_cmd",
-    sigma: float = BASE_HEIGHT_SIGMA,
+    half_reward_error_m: float = 0.06,
     asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
 ) -> torch.Tensor:
+  """Retain a height floor; unlock the rest by following active commands."""
   cmd = _cmd(env, command_name)
   robot = _robot(env, asset_cfg)
   z = robot.data.root_link_pos_w[:, 2] - env.scene.env_origins[:, 2]
-  return torch.exp(-torch.square(z - cmd[:, 2]) / sigma)
+  height_score = torch.reciprocal(1.0 + torch.square((z - cmd[:, 2]) / half_reward_error_m))
+  actual = torch.stack((robot.data.root_link_lin_vel_b[:, 0],
+                        robot.data.root_link_ang_vel_b[:, 2]), dim=1)
+  # Relative deficit: 1 when stalled, 0 on target. A zero/small command
+  # must not destroy the standing reward. Use the worse active axis so that
+  # following vx alone cannot unlock full height credit on a turning command.
+  magnitude = cmd[:, :2].abs()
+  activity = (magnitude / 0.3).clamp(max=1.0)
+  deficit = ((cmd[:, :2] - actual).abs() / magnitude.clamp(min=0.3)).clamp(max=1.0)
+  return height_score * (1.0 - 0.65 * (activity * deficit).amax(dim=1))
+
+
+def support_offset(env, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+  """Fore/aft axle midpoint relative to the hip midpoint in the body frame."""
+  robot = _robot(env, asset_cfg)
+  lf, rf, lw, rw = robot.data.body_link_pos_w[:, asset_cfg.body_ids].unbind(dim=1)
+  # Project the displacement onto the robot's local forward axis (wxyz).
+  w, x, y, z = robot.data.root_link_quat_w.unbind(dim=1)
+  forward = torch.stack((1 - 2*(y*y + z*z), 2*(x*y + w*z), 2*(x*z - w*y)), dim=1)
+  offset = (0.5 * ((lw - lf) + (rw - rf)) * forward).sum(dim=1)
+  return ((offset.abs() - 0.08).clamp(min=0.0) / 0.10).square()
 
 
 # ---------------------------------------------------------------------------

@@ -223,27 +223,47 @@ def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
   rewards = {
     "tracking_lin_vel": _reward_term(
-      rw.tracking_lin_vel, 1.0, command_name=COMMAND_NAME
+      rw.tracking_lin_vel, 1.5, clip=1.5, command_name=COMMAND_NAME
     ),
-    "tracking_lin_vel_enhance": _reward_term(
-      rw.tracking_lin_vel_enhance, 1.0, command_name=COMMAND_NAME
+    # Unlike the old exponential penalty, this does not flatten for large
+    # command errors. Zero velocity gives zero progress for every command.
+    "tracking_lin_vel_progress": _reward_term(
+      rw.tracking_lin_vel_progress, 0.85, clip=4.0, command_name=COMMAND_NAME
     ),
     "tracking_ang_vel": _reward_term(
-      rw.tracking_ang_vel, 1.0, command_name=COMMAND_NAME
+      rw.tracking_ang_vel, 1.5, clip=1.5, command_name=COMMAND_NAME
     ),
-    "tracking_ang_vel_enhance": _reward_term(
-      rw.tracking_ang_vel_enhance, 1.0, command_name=COMMAND_NAME
+    "tracking_ang_vel_progress": _reward_term(
+      rw.tracking_ang_vel_progress, 0.75, clip=4.0, command_name=COMMAND_NAME
     ),
-    "base_height": _reward_term(rw.base_height, 1.0, command_name=COMMAND_NAME),
+    # Keep the height signal useful even near the collapsed/grounded pose.
+    "base_height": _reward_term(
+      rw.base_height, 3.0, clip=3.0, command_name=COMMAND_NAME,
+      half_reward_error_m=0.06,
+    ),
     "nominal_state": _reward_term(rw.nominal_state, -1.0, asset_cfg=leg_cfg),
-    "lin_vel_z": _reward_term(rw.lin_vel_z, -1.0),
-    "ang_vel_xy": _reward_term(rw.ang_vel_xy, -0.20),
-    "orientation": _reward_term(rw.orientation, -100.0, clip=2.0),
-    "dof_vel": _reward_term(rw.dof_vel, -5e-5, asset_cfg=leg_cfg),
+    # Left/right symmetry alone cannot see both legs bracing forward together.
+    "support_offset": _reward_term(
+      rw.support_offset, -0.5, clip=1.0,
+      asset_cfg=SceneEntityCfg(ROBOT_NAME, body_names=(
+        "lf0_Link", "rf0_Link", "l_wheel_Link", "r_wheel_Link",
+      ), preserve_order=True),
+    ),
+    # Dynamic body damping; leave commanded forward speed and yaw rate out.
+    "lin_vel_z": _reward_term(rw.lin_vel_z, -2.5, clip=1.5),
+    "ang_vel_xy": _reward_term(rw.ang_vel_xy, -0.55, clip=1.5),
+    # Penalize tilt without making a low, flat pose preferable to standing up.
+    "orientation": _reward_term(rw.orientation, -8.0, clip=3.0),
+    # Fudan-style small-tilt sensitivity without its full -100 coefficient:
+    # cap the *additional* cost so standing up/turning remains worthwhile.
+    "orientation_fine": _reward_term(rw.orientation, -12.0, clip=0.08),
+    # Penalize actual leg motion as well as alternating leg commands. Neither
+    # term includes the two wheels, which must keep turning for locomotion.
+    "dof_vel": _reward_term(rw.dof_vel, -0.0015, asset_cfg=leg_cfg),
     "dof_acc": _reward_term(rw.dof_acc, -2.5e-7, asset_cfg=active_cfg),
     "torques": _reward_term(rw.torques, -1e-4, action_name=ACTION_NAME),
     "action_rate": _reward_term(rw.action_rate, -0.01),
-    "action_smooth": _reward_term(rw.action_smooth, -0.01),
+    "action_smooth": _reward_term(rw.action_smooth, -0.030),
     "collision": _reward_term(rw.collision, -1.0),
     "dof_pos_limits": _reward_term(rw.dof_pos_limits, -1.0, asset_cfg=leg_cfg),
   }

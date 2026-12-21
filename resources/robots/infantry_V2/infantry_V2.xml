@@ -34,13 +34,13 @@
         <inertial pos="0.0552763 -0.0165544 -0.00927161" quat="-0.005176 0.693173 0.0544357 0.718694" mass="1.1132" diaginertia="0.00641833 0.00468513 0.00204569" />
         <joint name="rf0_Joint" pos="0 0 0" axis="0 0 1" armature="0.01" damping="0.03" frictionloss="0.015" range="-100 100" actuatorfrcrange="-50 50" />
         <geom type="mesh" rgba="1 1 1 1" mesh="rf0_Link" name="rf0_Link_geom" />
-        <site name="Right_front_site1" pos="0.09435 0 0" size="0.005" rgba="1 0 0 1" />
+        <site name="Right_front_site1" pos="0.09435 0 0.01" size="0.005" rgba="1 0 0 1" />
         <site name="right_lf0_qitanhuang" pos="0.0155 -0.0445 -0.008" size="0.005" rgba="1 0 0 1" />
         <body name="rf1_Link" pos="0.17472 0 0">
           <inertial pos="-0.00283459 -0.0710676 0.0068255" quat="0.483182 0.50274 -0.490133 0.523027" mass="0.306873" diaginertia="0.0025405 0.00248016 8.5602e-05" />
           <joint name="rf1_Joint" pos="0 0 0" axis="0 0 1" armature="0.01" damping="0.03" frictionloss="0.015" limited="true" range="-1.1 0.63" actuatorfrcrange="-50 50" />
           <geom type="mesh" rgba="1 1 1 1" mesh="rf1_Link" name="rf1_Link_geom" />
-          <site name="Right_front_site2" pos="-0.0160931 0.0609099 0" size="0.005" rgba="1 0 0 1" />
+          <site name="Right_front_site2" pos="-0.0160931 0.0609099 0.01" size="0.005" rgba="1 0 0 1" />
           <site name="right_lf1_qitanhuang" pos="0.005 -0.046 -0.005" size="0.01" rgba="1 0 0 1" />
           <body name="r_wheel_Link" pos="0 -0.208 0.016">
             <inertial pos="4.1184e-06 -0.00019289 0.019562" mass="0.4904" fullinertia="0.00033958 0.00034133 0.0005817 0 0 0" />
@@ -53,13 +53,13 @@
         <inertial pos="0.055403 0.016584 -0.0092702" quat="0.00463484 0.693099 -0.0538381 0.718814" mass="1.1128" diaginertia="0.00641157 0.0046755 0.00204815" />
         <joint name="lf0_Joint" pos="0 0 0" axis="0 0 1" armature="0.01" damping="0.03" frictionloss="0.015" range="-100 100" actuatorfrcrange="-50 50" />
         <geom type="mesh" rgba="1 1 1 1" mesh="lf0_Link" name="lf0_Link_geom" />
-        <site name="Left_front_site1" pos="0.09435 0 0" size="0.005" rgba="1 0 0 1" />
+        <site name="Left_front_site1" pos="0.09435 0 0.01" size="0.005" rgba="1 0 0 1" />
         <site name="left_lf0_qitanhuang" pos="0.0155 0.0445 -0.008" size="0.005" rgba="1 0 0 1" />
         <body name="lf1_Link" pos="0.17472 0 0">
           <inertial pos="-0.0028358 0.071068 0.0068255" quat="0.50274 0.483182 -0.523027 0.490133" mass="0.30687" diaginertia="0.0025405 0.00248016 8.5602e-05" />
           <joint name="lf1_Joint" pos="0 0 0" axis="0 0 1" armature="0.01" damping="0.03" frictionloss="0.015" limited="true" range="-0.63 1.1" actuatorfrcrange="-50 50" />
           <geom type="mesh" rgba="1 1 1 1" mesh="lf1_Link" name="lf1_Link_geom" />
-          <site name="Left_front_site2" pos="-0.0160931 -0.0609099 0" size="0.01" rgba="1 0 0 1" />
+          <site name="Left_front_site2" pos="-0.0160931 -0.0609099 0.01" size="0.01" rgba="1 0 0 1" />
           <site name="left_lf1_qitanhuang" pos="0.005 0.046 -0.005" size="0.01" rgba="1 0 0 1" />
           <body name="l_wheel_Link" pos="0 0.208 0.016">
             <inertial pos="-4.1184e-06 0.00019289 0.019562" mass="0.4904" fullinertia="0.00033958 0.00034133 0.0005817 0 0 0" />

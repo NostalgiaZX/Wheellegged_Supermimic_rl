@@ -4,6 +4,10 @@ wandb/
 MUJOCO_LOG.TXT
 *.log
 
+# Generated LQR rollout datasets and interactive recordings
+/lqr_trials/
+/lqr_recordings/
+
 # Model checkpoints / exported policies
 *.pt
 *.onnx

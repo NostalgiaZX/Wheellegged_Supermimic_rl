@@ -45,7 +45,7 @@
           <body name="r_wheel_Link" pos="0 -0.208 0.016">
             <inertial pos="4.1184e-06 -0.00019289 0.019562" mass="0.4904" fullinertia="0.00033958 0.00034133 0.0005817 0 0 0" />
             <joint name="r_wheel_Joint" pos="0 0 0" axis="0 0 1" damping="0.002" frictionloss="0.001" actuatorfrcrange="-5 5" armature="0.002" />
-            <geom type="cylinder" size="0.06 0.03075" rgba="0.18 0.18 0.18 1" name="r_wheel_Link_geom" />
+            <geom type="mesh" mesh="r_wheel_Link" rgba="0.18 0.18 0.18 1" name="r_wheel_Link_geom" />
           </body>
         </body>
       </body>
@@ -64,7 +64,7 @@
           <body name="l_wheel_Link" pos="0 0.208 0.016">
             <inertial pos="-4.1184e-06 0.00019289 0.019562" mass="0.4904" fullinertia="0.00033958 0.00034133 0.0005817 0 0 0" />
             <joint name="l_wheel_Joint" pos="0 0 0" axis="0 0 1" damping="0.002" frictionloss="0.001" actuatorfrcrange="-5 5" armature="0.002" />
-            <geom type="cylinder" size="0.06 0.03075" rgba="0.18 0.18 0.18 1" name="l_wheel_Link_geom" />
+            <geom type="mesh" mesh="l_wheel_Link" rgba="0.18 0.18 0.18 1" name="l_wheel_Link_geom" />
           </body>
         </body>
       </body>

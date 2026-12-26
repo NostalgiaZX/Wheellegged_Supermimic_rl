@@ -48,7 +48,7 @@ services:
     tty: true
     command: bash
 
-  # Smoke-test both registered tasks (PPO + SuperMimic).
+  # Smoke-test the PPO environment shared by both training entry points.
   smoke:
     <<: *common
     container_name: wheelleg-smoke
@@ -82,16 +82,17 @@ services:
       --num-envs ${PLAY_NUM_ENVS:-1}
       --viewer ${PLAY_VIEWER:-viser}
 
-  # SuperMimic GenCoord world-model training.
+  # LQR trajectory world-model warmup followed by standard PPO.
   supermimic:
     <<: *common
     container_name: wheelleg-supermimic
     restart: "no"
     command: >
-      python scripts/train_supermimic.py ${SM_TASK:-Supermimic-GenCoord-WheelLeg}
+      python scripts/train_supermimic.py
       --num-envs ${SM_NUM_ENVS:-64}
-      --motion-file ${MOTION_FILE:-/workspace/wheellegged_supermimic_rl/resources/motions/wheelleg_standing_100fps.npz}
-      --runner.run-name ${SM_RUN_NAME:-wheelleg-sm}
-      --runner.max-iterations ${SM_MAX_ITERS:-2000}
-      --runner.save-interval ${SM_SAVE_INTERVAL:-1000}
-      --runner.log-interval ${SM_LOG_INTERVAL:-10}
+      --motion-file ${MOTION_FILE:-/workspace/wheellegged_supermimic_rl/lqr_recordings}
+      --run-name ${SM_RUN_NAME:-wheelleg-sm}
+      --max-iterations ${SM_MAX_ITERS:-4000}
+      --save-interval ${SM_SAVE_INTERVAL:-1000}
+      --log-interval ${SM_LOG_INTERVAL:-10}
+      --stage-switch-iter ${SM_STAGE_SWITCH_ITER:-2000}

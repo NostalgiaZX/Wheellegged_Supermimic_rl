@@ -14,6 +14,7 @@ DEFAULT_GAIN = (
     ROOT.parent / "Wheel-Legged-Robot-2026/app/chassis_parameter/national_gold.h"
 )
 SIDES = ("l", "r")
+GUIDE_JOINTS = frozenset(f"usher{i}_Joint" for i in range(1, 5))
 GOLD_LEG_TRIM = (-10.825, 16.196, -8.7976, 1.9941, -0.2330)
 # XML's nominal upright IK is defined with the axle directly below the hip.
 # Transfer the *variation* of the Gold trim, not its encoder-frame constant.
@@ -62,7 +63,10 @@ def leg(q):
     return np.array([L, np.arctan2(x, down), h + k + w]), J
 
 
-def setup(height, dt):
+STARTUP_HEIGHT = 0.10
+
+
+def setup(height, dt, *, prone=False):
     spec = mj.MjSpec.from_file(str(XML))
     spec.worldbody.add_geom(
         name="teacher_floor",
@@ -74,6 +78,7 @@ def setup(height, dt):
     m = spec.compile()
     m.opt.timestep = dt
     d = mj.MjData(m)
+    height = STARTUP_HEIGHT if prone else height
     d.qpos[2] = height
     joints = [
         [m.joint(n).id for n in (s + "f0_Joint", s + "f1_Joint", s + "_wheel_Joint")]
@@ -85,7 +90,9 @@ def setup(height, dt):
         [
             j
             for j in range(m.njnt)
-            if m.jnt_type[j] == mj.mjtJoint.mjJNT_HINGE and j not in np.ravel(joints)
+            if m.jnt_type[j] == mj.mjtJoint.mjJNT_HINGE
+            and j not in np.ravel(joints)
+            and m.joint(j).name not in GUIDE_JOINTS
         ]
     ]
     target = height + 0.08725 - 0.06
@@ -111,7 +118,7 @@ def setup(height, dt):
         mj.mj_forward(m, d)
         return (d.site_xpos[pairs[:, 0]] - d.site_xpos[pairs[:, 1]]).ravel()
 
-    seed = np.zeros(8)
+    seed = np.zeros(len(passive))
     for f in np.linspace(0, 1, 11):
         for i, sign in enumerate((1, -1)):
             d.qpos[qa[i, :2]] = f * sign * ik.x

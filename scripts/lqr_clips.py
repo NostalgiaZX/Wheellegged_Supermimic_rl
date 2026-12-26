@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 import numpy as np
 import mujoco as mj
+from lqr_rollout import GUIDE_JOINTS
 
 FPS = 100
 
@@ -40,7 +41,11 @@ class Replay:
                 n.decode() if isinstance(n, bytes) else str(n)
                 for n in clip["joint_names"]
             ]
-            if len(labels) != len(names) or set(labels) != set(names):
+            if (
+                len(set(labels)) != len(labels)
+                or set(labels) - set(names)
+                or set(names) - set(labels) - GUIDE_JOINTS
+            ):
                 raise ValueError("Joint list does not match the loaded robot")
             self.joints = np.asarray(clip["joint_pos"], dtype=float)
             self.pos = np.asarray(clip["root_pos_w"], dtype=float)
@@ -49,7 +54,7 @@ class Replay:
         if not (
             0 < self.fps <= 1000
             and self.frames
-            and self.joints.shape == (self.frames, len(names))
+            and self.joints.shape == (self.frames, len(labels))
             and self.pos.shape == (self.frames, 3)
             and self.quat.shape == (self.frames, 4)
             and all(np.isfinite(a).all() for a in (self.pos, self.quat, self.joints))

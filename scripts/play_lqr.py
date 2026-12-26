@@ -15,6 +15,7 @@ from mjviser import ViserMujocoScene
 
 from lqr_rollout import DEFAULT_GAIN, ROOT, Teacher, gains, setup
 from lqr_clips import FPS, Replay, save_clip
+from lqr_startup import Phase, ProneStartup, reset_startup_pose
 from wheelleg_teleop import TeleopState, install_teleop_routes
 
 
@@ -28,19 +29,25 @@ def main():
     p.add_argument("--height-rate", type=float, default=0.10, help="J/K rate (m/s)")
     p.add_argument("--gain", type=Path, default=DEFAULT_GAIN)
     p.add_argument("--record-dir", type=Path, default=ROOT / "lqr_recordings")
+    p.add_argument(
+        "--startup-seed", type=int, help="Reproduce the sequence of random reset poses"
+    )
     a = p.parse_args()
     rates = [a.lin_vel, a.yaw_vel, a.height_rate]
     if not 0.10 <= a.height <= 0.25 or not np.isfinite(rates).all() or min(rates) < 0:
         p.error("height must be 0.10–0.25 m and rates finite and nonnegative")
     dt = 0.005
     K = gains(a.gain)
-    m, d, qa, da, pairs = setup(a.height, dt)
-    initial = d.qpos.copy()
+    m, d, qa, da, pairs = setup(a.height, dt, prone=True)
+    folded_pose = d.qpos.copy()
+    rng = np.random.default_rng(a.startup_seed)
+    angles = reset_startup_pose(m, d, qa, folded_pose, rng)
 
     def controller():
         return Teacher(m, d, qa, da, pairs, K)
 
     teacher = controller()
+    startup = ProneStartup(teacher, a.height)
     keys = TeleopState(a.height, *rates)
     install_teleop_routes(keys)
     m.stat.center[:] = [0, 0, a.height]
@@ -61,7 +68,7 @@ def main():
         '<iframe title="W/S A/D J/K keyboard" src="/teleop" style="width:100%;height:120px;border:0"></iframe>'
     )
     reset = Event()
-    button = server.gui.add_button("Reset to standing")
+    button = server.gui.add_button("Reset random pose / Startup")
 
     @button.on_click
     def _reset(_):
@@ -115,6 +122,8 @@ def main():
                             finish("button")
                         elif replay is not None or failed:
                             notice.content = "请先返回驾驶模式或复位车体，再开始录制。"
+                        elif startup.phase != Phase.READY:
+                            notice.content = "Startup 进行中；平衡完成后才可录制。"
                         else:
                             rows = []
                             clip_tick = 0
@@ -173,15 +182,25 @@ def main():
                 if rows is not None:
                     notice.content = "录制中不能复位；请先停止并保存。"
                     continue
-                mj.mj_resetData(m, d)
-                d.qpos[:] = initial
-                mj.mj_forward(m, d)
+                angles = reset_startup_pose(m, d, qa, folded_pose, rng)
                 teacher = controller()
+                startup = ProneStartup(teacher, a.height)
                 keys.reset(a.height)
                 failed = False
                 n = 0
-            vx, wz, height = keys.update(dt if not failed else 0.0)
-            if not failed:
+                notice.content = "已复位：随机双腿角度，正在起身。"
+            previous_phase = startup.phase
+            if previous_phase != Phase.READY:
+                vx, wz = 0.0, 0.0
+                startup.step()
+                height = startup.height
+                failed = startup.phase == Phase.FAILED
+                if startup.phase == Phase.READY:
+                    keys.reset(a.height)
+                    notice.content = "Startup 完成；LQR 已接管，可以驾驶或录制。"
+            else:
+                vx, wz, height = keys.update(dt if not failed else 0.0)
+            if not failed and previous_phase == Phase.READY:
                 try:
                     row = teacher.step(
                         height,
@@ -202,14 +221,27 @@ def main():
             if n % 8 == 0:
                 mj.mj_forward(m, d)
                 scene.update_from_mjdata(d)
-            if n % 40 == 0:
+            if n % 40 == 0 or previous_phase != startup.phase:
                 R = d.xmat[teacher.bid].reshape(3, 3)
                 measured = (R.T @ d.qvel[:3])[0]
+                status = {
+                    Phase.ROTATE: "Startup · 双腿向中心旋转",
+                    Phase.ADJUST_LEG_ANGLE: "Startup · 收腿并对中",
+                    Phase.BALANCE: "Startup · LQR 接管，平滑升高",
+                    Phase.READY: "LIVE · CPU MuJoCo",
+                    Phase.FAILED: f"Startup failed · {escape(startup.failure)}",
+                }[startup.phase]
+                if failed and startup.phase == Phase.READY:
+                    status = "FALLEN — reset to continue"
                 info.content = (
-                    f"<b>{'FALLEN — reset to continue' if failed else 'LIVE · CPU MuJoCo'}</b> · t={d.time:.1f}s<br>"
+                    f"<b>{status}</b> · t={d.time:.1f}s<br>"
                     f"Command: vx={vx:+.2f} m/s, wz={wz:+.2f} rad/s, height={height:.3f} m<br>"
                     f"Measured: vx={measured:+.2f} m/s, wz={d.qvel[5]:+.2f} rad/s, height={d.qpos[2]:.3f} m"
                 )
+                if startup.phase != Phase.READY:
+                    info.content += (
+                        f"<br>Initial legs L/R: {angles[0]:+.2f} / {angles[1]:+.2f} rad"
+                    )
                 if rows is not None:
                     info.content += (
                         f"<br>● 录制：{len(rows)} 帧 · {len(rows) / FPS:.2f} s"

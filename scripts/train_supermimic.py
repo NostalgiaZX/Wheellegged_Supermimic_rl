@@ -22,6 +22,7 @@ from supermimic.scripts.train_utils import setup_device  # noqa: E402
 from tasks.supermimic.ppo_warmup import (  # noqa: E402
     MotionReference, list_motions, use_ppo_commands, warmup_reference,
 )
+from tasks.supermimic.warmup_critics import HORIZON  # noqa: E402
 
 LQR_RECORDINGS = Path(__file__).resolve().parents[1] / "lqr_recordings"
 
@@ -80,6 +81,8 @@ def main() -> None:
             for path, ref in zip(motion_files, references, strict=True)
         ],
         "warmup_steps": args.stage_switch_iter,
+        "imagination_horizon": HORIZON, "dual_critic": True,
+        "real_value_rollout_steps": agent.num_steps_per_env,
         "ppo_updates": ppo_iterations, "command_order": ["vx", "wz", "height"],
     })
     print(f"[INFO] LQR references: {len(references)} clip(s), independently sampled per environment")

@@ -7,6 +7,7 @@ rollouts optimize the policy mean; they never populate PPO's rollout storage.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from mjlab.utils.lab_api.math import quat_apply_inverse
 
 from envs.robot_cfg import ACTION_JOINT_NAMES, LEG_JOINT_NAMES
 from tasks.ppo.env_cfg import COMMAND_NAME
+from .warmup_critics import HORIZON, MimicValue, RealValueWarmup
 
 
 @dataclass(frozen=True)
@@ -26,6 +28,9 @@ class MotionReference:
   fps: float
   commands: np.ndarray
   state: np.ndarray
+  joint_names: tuple[str, ...]
+  initial_root: np.ndarray  # unscaled xyz, wxyz, world linear and angular velocity
+  initial_joints: np.ndarray  # (2, all joints): positions and velocities
 
   @classmethod
   def from_motion(cls, path: Path) -> MotionReference:
@@ -55,6 +60,7 @@ class MotionReference:
         or not np.allclose(np.linalg.norm(quat, axis=1), 1, atol=1e-4)
         or not np.allclose(np.diff(time), 1 / fps, rtol=1e-3, atol=1e-6)):
       raise ValueError(f"Invalid or unsynchronized LQR trajectory: {path}")
+    initial_root = np.concatenate((pos[0], quat[0], lin[0], ang[0]))
     rotation, lin, ang = (torch.as_tensor(x, dtype=torch.float32) for x in (quat, lin, ang))
     gravity = quat_apply_inverse(rotation, lin.new_tensor([0., 0., -1.]).expand_as(lin))
     state = np.concatenate((
@@ -63,7 +69,10 @@ class MotionReference:
         dq[:, [names.index(x) for x in ACTION_JOINT_NAMES]] * 0.05,
         quat_apply_inverse(rotation, lin).numpy() * 2.0, pos[:, 2:3] * 10.0,
     ), axis=1)
-    return cls(fps, commands[:, [command_names.index(x) for x in ("vx", "wz", "height")]], state)
+    return cls(
+        fps, commands[:, [command_names.index(x) for x in ("vx", "wz", "height")]],
+        state, tuple(names), initial_root, np.stack((q[0], dq[0])),
+    )
 
 
 def list_motions(source: str | Path) -> list[Path]:
@@ -136,10 +145,69 @@ def use_ppo_commands(env) -> None:
   env.reset()
 
 
+@contextmanager
+def _reference_resets(raw, references, clip_ids):
+  """Override only this env's two reset events, before forward and history backfill."""
+  robot = raw.scene["robot"]
+  names = tuple(robot.joint_names)
+  ordered = []
+  for i, ref in enumerate(references):
+    if set(ref.joint_names) != set(names):
+      raise ValueError(f"LQR clip {i} joint mismatch: {set(ref.joint_names) ^ set(names)}")
+    ordered.append(ref.initial_joints[:, [ref.joint_names.index(n) for n in names]])
+  roots = raw.scene.env_origins.new_tensor(np.stack([ref.initial_root for ref in references]))
+  joints = robot.data.default_joint_pos.new_tensor(np.stack(ordered))
+
+  def reset_root(env, env_ids, **_):
+    # index_select returns a copy so adding origins cannot shift the recording.
+    state = roots.index_select(0, clip_ids[env_ids])
+    state[:, :3] += env.scene.env_origins[env_ids]
+    # mjlab converts world angular velocity to the free joint's body frame.
+    robot.data.write_root_state(state, env_ids=env_ids)
+
+  def reset_joints(env, env_ids, **_):
+    state = joints.index_select(0, clip_ids[env_ids])
+    robot.data.write_joint_state(state[:, 0], state[:, 1], env_ids=env_ids)
+
+  base_event = raw.event_manager.get_term_cfg("reset_base")
+  joint_event = raw.event_manager.get_term_cfg("reset_robot_joints")
+  cmd = raw.command_manager.get_term(COMMAND_NAME)
+  old_funcs = base_event.func, joint_event.func
+  old_modes = raw.cfg.auto_reset, cmd.cfg.manual_control
+  # mjlab calls this hook after reward computation but before observation
+  # history advances. Partial resets already have their new command via pick().
+  pending = torch.empty_like(cmd.command)
+  previous_update = cmd._update_command
+
+  def advance_command(env_ids):
+    previous_update(env_ids)
+    if env_ids is None:
+      cmd.command.copy_(pending)
+
+  try:
+    base_event.func, joint_event.func = reset_root, reset_joints
+    raw.cfg.auto_reset, cmd.cfg.manual_control = False, True
+    cmd._update_command = advance_command
+    yield pending
+  finally:
+    cmd._update_command = previous_update
+    base_event.func, joint_event.func = old_funcs
+    raw.cfg.auto_reset, cmd.cfg.manual_control = old_modes
+
+
 def warmup_reference(runner, references: list[MotionReference], steps: int, log_interval: int) -> None:
   """Collect one real step per iteration and update from a small replay window."""
   if steps == 0:
     return
+  if not references:
+    raise ValueError("Reference warmup requires at least one clip")
+  raw = runner.env.unwrapped
+  clip_ids = torch.empty(raw.num_envs, device=raw.device, dtype=torch.long)
+  with _reference_resets(raw, references, clip_ids) as pending:
+    _run_warmup(runner, references, steps, log_interval, clip_ids, pending)
+
+
+def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
   env = runner.env
   raw = env.unwrapped
   cmd = raw.command_manager.get_term(COMMAND_NAME)
@@ -152,9 +220,6 @@ def warmup_reference(runner, references: list[MotionReference], steps: int, log_
   limit = env.clip_actions
   if limit is None:
     raise ValueError("Reference warmup requires PPO action clipping")
-  cmd.cfg.manual_control = True
-  original_auto_reset = raw.cfg.auto_reset
-  raw.cfg.auto_reset = False  # Pick the new clip before resetting and building its observation history.
   n = env.num_envs
   commands = cmd.command.new_tensor(all_commands)
   stops = torch.as_tensor(np.cumsum([len(ref.commands) for ref in references]),
@@ -166,6 +231,7 @@ def warmup_reference(runner, references: list[MotionReference], steps: int, log_
 
   def pick(env_ids):
     clip = torch.randint(len(references), (env_ids.numel(),), device=commands.device)
+    clip_ids[env_ids] = clip
     frame[env_ids] = starts[clip]
     last_frame[env_ids] = stops[clip] - 1
     cmd.command[env_ids] = commands[frame[env_ids]]
@@ -180,6 +246,13 @@ def warmup_reference(runner, references: list[MotionReference], steps: int, log_
     raise ValueError("Reference warmup requires the PPO (5,25) actor and 141-D critic layout")
 
   model = WarmupWorldModel(dr.shape[-1]).to(h.device)
+  mimic = MimicValue(dr.shape[-1]).to(h.device)
+  mimic_opt = torch.optim.Adam(mimic.parameters(), lr=2e-4)
+  real_value = RealValueWarmup(runner)
+  gamma, lam = runner.alg.gamma, runner.alg.lam
+  vmax = raw.step_dt / (1.0 - gamma)
+  print(f"[INFO] Dual critic warmup: horizon={HORIZON}, real rollout={real_value.length}, "
+        f"gamma={gamma}, lambda={lam}")
   reference_state = h.new_tensor(np.concatenate([ref.state for ref in references]))
   command_scale = raw.observation_manager.get_term_cfg("actor", "command").scale
   scaled_commands = commands * torch.as_tensor(command_scale, device=h.device)
@@ -199,12 +272,15 @@ def warmup_reference(runner, references: list[MotionReference], steps: int, log_
   )]
   for step in range(steps):
     with torch.no_grad():
+      features = real_value.features(obs)
       action = actor(obs, stochastic_output=True).clamp(-limit, limit)
-      # The action used frame t's command. The observation assembled by step()
-      # must carry the command for t+1 (PPO reward isn't used in warmup).
+      # Reward uses command t; advance_command installs t+1 for the next obs.
       next_frame = frame + 1
-      cmd.command.copy_(commands[next_frame])
-      obs, _, dones, _ = env.step(action)
+      pending.copy_(commands[next_frame])
+      obs, reward, dones, _ = env.step(action)
+      reset = dones.reshape(-1).bool() | (next_frame == last_frame)
+      # Bootstrap timeouts/clip truncations from the pre-reset successor only.
+      real_value.append(features, reward, obs, raw.reset_terminated, reset)
       next_h, next_base, next_dr = _snapshot(raw, obs)
       next_state = model.state(next_h, next_base)
       fields = (h, base, dr, action, next_state)
@@ -215,7 +291,7 @@ def warmup_reference(runner, references: list[MotionReference], steps: int, log_
       for dst, value in zip(replay, (*fields, frame, last_frame, valid), strict=True):
         dst[start:start + n].copy_(value)
       frame.copy_(next_frame)
-      reset_ids = (dones.reshape(-1).bool() | (frame == last_frame)).nonzero().flatten()
+      reset_ids = reset.nonzero().flatten()
       if reset_ids.numel():
         pick(reset_ids)
         obs, _ = raw.reset(env_ids=reset_ids)
@@ -223,6 +299,7 @@ def warmup_reference(runner, references: list[MotionReference], steps: int, log_
       else:
         h, base, dr = next_h, next_base, next_dr
 
+    real_value.update(final=step + 1 == steps)
     available = min(step + 1, replay_slots) * n
     ids = torch.randint(available, (min(512, available),), device=h.device)
     ids = ids[replay[-1][ids]]
@@ -235,8 +312,7 @@ def warmup_reference(runner, references: list[MotionReference], steps: int, log_
     nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     model_opt.step()
 
-    # Same supervised velocity-encoder objective as SequencePPO, independent
-    # of the actor loss. The shared critic value head is never called here.
+    # Keep the encoder's supervised update separate from both value losses.
     encoder_loss = F.mse_loss(actor.encode(hist), root[:, :3])
     encoder_opt.zero_grad(set_to_none=True)
     encoder_loss.backward()
@@ -247,8 +323,14 @@ def warmup_reference(runner, references: list[MotionReference], steps: int, log_
     if step < min(32, steps // 4):
       continue
     model.requires_grad_(False)
-    losses = []
-    for offset in range(1, 9):
+    mimic.requires_grad_(False)
+    inputs, rewards, continuation, masks = [], [], [], []
+    alive = torch.ones_like(ref_frame, dtype=hist.dtype)
+    ret = torch.zeros_like(alive)
+    features = mimic.features(model.state(hist, root), reference_state[ref_frame],
+                              hist, ctx, ref_end - ref_frame, raw.step_dt)
+    inputs.append(features.detach())
+    for offset in range(1, HORIZON + 1):
       next_frame = ref_frame + offset
       valid = next_frame <= ref_end
       index = torch.minimum(next_frame, ref_end)
@@ -256,15 +338,33 @@ def warmup_reference(runner, references: list[MotionReference], steps: int, log_
       predicted = model(hist, root, ctx, mean)
       hist, root = model.advance(hist, predicted, mean, scaled_commands[index])
       error = _tracking_loss(predicted, reference_state[index], default_q[ids % n], mean)
-      losses.append(torch.where(valid, error, 0.).sum())
-    actor_loss = torch.stack(losses).sum() / (ref_end - ref_frame).clamp(max=8).sum()
+      # Positive bounded reward: a failure can't improve return by ending costs.
+      imitation = torch.where(valid, raw.step_dt / (1.0 + error), 0.)
+      ret = ret + gamma**(offset - 1) * alive * imitation
+      # Smooth tilt survival for differentiable imagination; never cross clips.
+      survive = torch.sigmoid((-0.1 - predicted[:, 5]) / 0.05) * (next_frame < ref_end)
+      alive = alive * survive
+      features = mimic.features(predicted, reference_state[index], hist, ctx,
+                                ref_end - index, raw.step_dt)
+      inputs.append(features.detach())
+      rewards.append(imitation.detach())
+      continuation.append(survive.detach())
+      masks.append(valid)
+    # Freeze critic weights but keep the derivative through the predicted state.
+    tail = mimic(features).squeeze(-1).clamp(max=vmax)
+    actor_loss = -(ret + gamma**HORIZON * alive * tail).mean()
     actor_opt.zero_grad(set_to_none=True)
     actor_loss.backward()
     nn.utils.clip_grad_norm_(actor.actor.parameters(), 1.0)
     actor_opt.step()
     model.requires_grad_(True)
+    mimic.requires_grad_(True)
+    mimic_loss = mimic.fit_rollout(mimic_opt, inputs, rewards, continuation, masks,
+                                    gamma, lam, vmax)
     if (step + 1) % log_interval == 0 or step + 1 == steps:
+      value_log = 'pending' if real_value.last_loss is None else f'{real_value.last_loss.item():.5f}'
       print(f"[LQR warmup {step + 1}/{steps}] world_model={model_loss.item():.5f} "
-            f"actor={actor_loss.item():.5f} encoder={encoder_loss.item():.5f}")
-  raw.cfg.auto_reset = original_auto_reset
+            f"actor={actor_loss.item():.5f} encoder={encoder_loss.item():.5f} "
+            f"mimic_critic={mimic_loss.item():.5f} ppo_critic={value_log} "
+            f"ppo_value_rollouts={real_value.updates}")
   print(f"[INFO] LQR sample counts in manifest order: {draws.tolist()}")

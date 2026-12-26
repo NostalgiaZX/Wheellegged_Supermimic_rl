@@ -148,8 +148,8 @@ class Teacher:
         self.signs = np.array([[1], [-1]])
 
     def step(self, height, vx, yaw_rate, record=False):
-        m, d, qa, da, pairs, K = self.plant
-        signs, bid, mass, hinge = self.signs, self.bid, self.mass, self.hinge
+        m, d, qa, da, _, K = self.plant
+        signs, bid, mass = self.signs, self.bid, self.mass
         dt = m.opt.timestep
         cmd = (vx, yaw_rate)
         mj.mj_forward(m, d)
@@ -157,7 +157,6 @@ class Teacher:
         pitch = np.arcsin(np.clip(-R[2, 0], -1, 1))
         roll = np.arctan2(R[2, 1], R[2, 2])
         yaw = np.arctan2(R[1, 0], R[0, 0])
-        vel = R.T @ d.qvel[:3]
         wx, wy, wz = d.qvel[3:6]
         if max(abs(pitch), abs(roll)) > 0.65 or not np.isfinite(d.qpos).all():
             raise StopIteration
@@ -264,43 +263,64 @@ class Teacher:
         wrench = np.stack([support, u[2:], -u[:2]], axis=1)
         tau = (signs * np.einsum("ijk,ij->ik", jacs, wrench)).ravel()
         d.ctrl[:] = np.clip(tau, *m.actuator_ctrlrange.T)
-        row = None
-        if record:
-            mj.mj_fwdActuation(m, d)
-            gap = d.site_xpos[pairs[:, 0]] - d.site_xpos[pairs[:, 1]]
-            planar = np.linalg.norm((gap @ R)[:, [0, 2]], axis=1).max()
-            residual = np.linalg.norm(gap, axis=1).max()
-            contacts = set()
-            for c in d.contact:
-                contacts.update((m.geom(c.geom1).name, m.geom(c.geom2).name))
-            row = dict(
-                wheel_contacts=[s + "_wheel_Link_geom" in contacts for s in SIDES],
-                other_contact=bool(
-                    contacts
-                    - {"teacher_floor", "r_wheel_Link_geom", "l_wheel_Link_geom"}
-                ),
-                length_ref=length_ref,
-                closure_planar=planar,
-                time=d.time,
-                command=[height, *cmd],
-                controller_reference=ref.copy(),
-                hip_compensation=hip_comp,
-                wheel_compensation=wheel_comp.copy(),
-                turn_load=turn_load,
-                actual=[d.qpos[2], vel[0], wz],
-                torque_requested=tau.copy(),
-                torque=d.actuator_force.copy(),
-                closure=residual,
-                leg_length=L.copy(),
-                root_pos_w=d.qpos[:3].copy(),
-                root_quat_w=d.qpos[3:7].copy(),
-                root_lin_vel_w=d.qvel[:3].copy(),
-                root_ang_vel_w=R @ d.qvel[3:6],
-                joint_pos=d.qpos[m.jnt_qposadr[hinge]].copy(),
-                joint_vel=d.qvel[m.jnt_dofadr[hinge]].copy(),
+        row = (
+            self.sample(
+                height, cmd, length_ref, L, tau, ref, hip_comp, wheel_comp, turn_load
             )
+            if record
+            else None
+        )
         mj.mj_step(m, d)
         return row
+
+    def sample(
+        self,
+        height,
+        cmd,
+        length_ref,
+        L,
+        tau,
+        ref,
+        hip_comp=0.0,
+        wheel_comp=(0.0, 0.0),
+        turn_load=0.0,
+    ):
+        """Capture the state and applied control before advancing one physics step."""
+        m, d, _, _, pairs, _ = self.plant
+        R = d.xmat[self.bid].reshape(3, 3)
+        hinge = self.hinge
+        mj.mj_fwdActuation(m, d)
+        gap = d.site_xpos[pairs[:, 0]] - d.site_xpos[pairs[:, 1]]
+        planar = np.linalg.norm((gap @ R)[:, [0, 2]], axis=1).max()
+        residual = np.linalg.norm(gap, axis=1).max()
+        contacts = set()
+        for c in d.contact:
+            contacts.update((m.geom(c.geom1).name, m.geom(c.geom2).name))
+        return dict(
+            wheel_contacts=[s + "_wheel_Link_geom" in contacts for s in SIDES],
+            other_contact=bool(
+                contacts - {"teacher_floor", "r_wheel_Link_geom", "l_wheel_Link_geom"}
+            ),
+            length_ref=length_ref,
+            closure_planar=planar,
+            time=d.time,
+            command=[height, *cmd],
+            controller_reference=ref.copy(),
+            hip_compensation=hip_comp,
+            wheel_compensation=np.array(wheel_comp),
+            turn_load=turn_load,
+            actual=[d.qpos[2], (R.T @ d.qvel[:3])[0], d.qvel[5]],
+            torque_requested=tau.copy(),
+            torque=d.actuator_force.copy(),
+            closure=residual,
+            leg_length=L.copy(),
+            root_pos_w=d.qpos[:3].copy(),
+            root_quat_w=d.qpos[3:7].copy(),
+            root_lin_vel_w=d.qvel[:3].copy(),
+            root_ang_vel_w=R @ d.qvel[3:6],
+            joint_pos=d.qpos[m.jnt_qposadr[hinge]].copy(),
+            joint_vel=d.qvel[m.jnt_dofadr[hinge]].copy(),
+        )
 
 
 def main():

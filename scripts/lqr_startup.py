@@ -82,7 +82,7 @@ class ProneStartup:
         self.phase = Phase.FAILED
         self.teacher.plant[1].ctrl[:] = 0
 
-    def step(self):
+    def step(self, record=False):
         """Step startup physics; caller must withhold driving until READY."""
         if self.phase in (Phase.READY, Phase.FAILED):
             return
@@ -100,7 +100,7 @@ class ProneStartup:
                 self.target_height - self.height, -0.10 * dt, 0.10 * dt
             )
             try:
-                c.step(self.height, 0.0, 0.0)
+                row = c.step(self.height, 0.0, 0.0, record)
             except StopIteration:
                 self.fail("Lost balance after LQR takeover")
                 return
@@ -118,7 +118,7 @@ class ProneStartup:
                     self.phase = Phase.READY
             else:
                 self.stable = 0.0
-            return
+            return row
 
         mj.mj_forward(m, d)
         R = d.xmat[c.bid].reshape(3, 3)
@@ -141,8 +141,7 @@ class ProneStartup:
             and self.wheels <= self.floor_contacts(d)
         ):
             self.phase = Phase.BALANCE
-            c.step(self.height, 0.0, 0.0)
-            return
+            return c.step(self.height, 0.0, 0.0, record)
 
         # Firmware uses virtual leg angle/length control and disables the wheels
         # during startup. Keep enough support to clear the simulated chassis mesh.
@@ -161,7 +160,22 @@ class ProneStartup:
         wrench = np.stack((force, moment, np.zeros(2)), axis=1)
         torque = (c.signs * np.einsum("ijk,ij->ik", jac, wrench)).ravel()
         d.ctrl[:] = np.clip(torque, *m.actuator_ctrlrange.T)
+        row = (
+            c.sample(
+                self.height,
+                (0.0, 0.0),
+                STARTUP_HEIGHT + 0.02725,
+                length,
+                torque,
+                np.full(
+                    10, np.nan
+                ),  # The rotate/center controller has no LQR reference.
+            )
+            if record
+            else None
+        )
         mj.mj_step(m, d)
+        return row
 
     def floor_contacts(self, data):
         return {

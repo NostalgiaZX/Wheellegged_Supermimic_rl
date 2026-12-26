@@ -7,7 +7,9 @@ port="${LQR_PORT:-8082}"
 replace="${LQR_KILL_PORT:-${PLAY_KILL_PORT:-1}}"
 [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || { echo 'Invalid LQR_PORT (expected 1..65535)' >&2; exit 2; }
 [[ $replace == 0 || $replace == 1 ]] || { echo 'LQR_KILL_PORT must be 0 or 1' >&2; exit 2; }
-mkdir -p "$repo/lqr_recordings"
+record_dir="$repo/lqr_recordings"
+mkdir -p "$record_dir"
+[[ -w "$record_dir" && -x "$record_dir" ]] || { echo "Recording directory is not writable: $record_dir" >&2; exit 1; }
 [[ -f "$params/national_gold.h" ]] || { echo 'Missing sibling firmware checkout' >&2; exit 1; }
 mode=()
 if [[ ${LQR_DETACH:-0} == 1 ]]; then mode=(-d); fi
@@ -39,7 +41,7 @@ exec docker run "${mode[@]}" --rm --init --name "wheelleg-lqr-$port" -e PYTHONDO
   --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -p "127.0.0.1:$port:8082" \
   -v "$repo:/w/wheellegged_supermimic_rl:ro" \
-  -v "$repo/lqr_recordings:/w/wheellegged_supermimic_rl/lqr_recordings:rw" \
+  --mount "type=bind,source=$record_dir,target=/recordings" \
   -v "$params:/w/Wheel-Legged-Robot-2026/app/chassis_parameter:ro" \
   -w /w/wheellegged_supermimic_rl --entrypoint python wheellegged-supermimic-rl:latest \
-  scripts/play_lqr.py --host 0.0.0.0 --port 8082 "$@"
+  scripts/play_lqr.py --host 0.0.0.0 --port 8082 --record-dir /recordings "$@"

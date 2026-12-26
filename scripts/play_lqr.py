@@ -5,7 +5,6 @@ import argparse
 from html import escape
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Event
 import time
 
 import mujoco as mj
@@ -67,15 +66,12 @@ def main():
     server.gui.add_html(
         '<iframe title="W/S A/D J/K keyboard" src="/teleop" style="width:100%;height:120px;border:0"></iframe>'
     )
-    reset = Event()
-    button = server.gui.add_button("Reset random pose / Startup")
-
-    @button.on_click
-    def _reset(_):
-        reset.set()
-
-    info = server.gui.add_html("Starting physics…")
     actions = SimpleQueue()
+    button = server.gui.add_button("Reset · 随机复位并暂停")
+    start = server.gui.add_button("Start startup · 开始起身")
+    button.on_click(lambda _: actions.put(("reset", None)))
+    start.on_click(lambda _: actions.put(("start", None)))
+    info = server.gui.add_html("已暂停，等待开始起身。")
     with server.gui.add_folder("Dataset · 录制 / 回放"):
         record = server.gui.add_button("开始 / 停止录制并保存")
         path_box = server.gui.add_text(
@@ -83,7 +79,7 @@ def main():
         )
         play = server.gui.add_button("回放指定文件")
         live = server.gui.add_button("结束回放，返回驾驶")
-        notice = server.gui.add_html("驾驶模式 · 尚未录制")
+        notice = server.gui.add_html("可先开启录制，再点击开始起身。")
     record.on_click(lambda _: actions.put(("record", None)))
     play.on_click(lambda _: actions.put(("play", path_box.value.strip())))
     live.on_click(lambda _: actions.put(("live", None)))
@@ -92,6 +88,7 @@ def main():
     clip_tick = 0
     replay_tick = 0
     height = a.height
+    waiting = True
 
     def finish(reason):
         nonlocal rows
@@ -117,17 +114,38 @@ def main():
             try:
                 while True:
                     action, value = actions.get_nowait()
-                    if action == "record":
+                    if action == "reset":
+                        if rows is not None or replay is not None:
+                            notice.content = "请先停止并保存录制，或结束回放，再复位。"
+                            continue
+                        angles = reset_startup_pose(m, d, qa, folded_pose, rng)
+                        teacher = controller()
+                        startup = ProneStartup(teacher, a.height)
+                        keys.reset(a.height)
+                        failed = False
+                        waiting = True
+                        n = 0
+                        notice.content = "已复位并暂停；可先开启录制，再点击开始起身。"
+                    elif action == "start" and replay is None and waiting:
+                        waiting = False
+                        keys.reset(a.height)
+                        n = 0
+                        notice.content = (
+                            "已开始起身。" if rows is None else "● 正在录制起身。"
+                        )
+                    elif action == "record":
                         if rows is not None:
                             finish("button")
                         elif replay is not None or failed:
                             notice.content = "请先返回驾驶模式或复位车体，再开始录制。"
-                        elif startup.phase != Phase.READY:
-                            notice.content = "Startup 进行中；平衡完成后才可录制。"
                         else:
                             rows = []
                             clip_tick = 0
-                            notice.content = "● 正在录制；再次点击录制按钮保存。"
+                            notice.content = (
+                                "● 录制已就绪；点击开始起身后从第一帧记录。"
+                                if waiting
+                                else "● 正在录制；再次点击录制按钮保存。"
+                            )
                     elif action == "play":
                         if rows is not None:
                             notice.content = "正在录制，请先停止并保存。"
@@ -163,7 +181,6 @@ def main():
                 deadline = time.monotonic()
                 continue
             if replay is not None:
-                reset.clear()
                 last = replay.frames - 1
                 index = min(int(replay_tick * dt * replay.fps), last)
                 if (
@@ -177,47 +194,50 @@ def main():
                 deadline = max(deadline + dt, time.monotonic() - dt)
                 time.sleep(max(0.0, deadline - time.monotonic()))
                 continue
-            if reset.is_set():
-                reset.clear()
-                if rows is not None:
-                    notice.content = "录制中不能复位；请先停止并保存。"
-                    continue
-                angles = reset_startup_pose(m, d, qa, folded_pose, rng)
-                teacher = controller()
-                startup = ProneStartup(teacher, a.height)
-                keys.reset(a.height)
-                failed = False
-                n = 0
-                notice.content = "已复位：随机双腿角度，正在起身。"
             previous_phase = startup.phase
-            if previous_phase != Phase.READY:
+            row = None
+            record_frame = rows is not None and clip_tick % round(1 / (FPS * dt)) == 0
+            sample_phase = previous_phase
+            advanced_from = d.time
+            if waiting:
+                vx, wz, height = 0.0, 0.0, startup.height
+            elif previous_phase != Phase.READY:
                 vx, wz = 0.0, 0.0
-                startup.step()
+                row = startup.step(record_frame)
                 height = startup.height
                 failed = startup.phase == Phase.FAILED
+                if startup.phase == Phase.BALANCE:
+                    sample_phase = Phase.BALANCE
                 if startup.phase == Phase.READY:
                     keys.reset(a.height)
-                    notice.content = "Startup 完成；LQR 已接管，可以驾驶或录制。"
+                    notice.content = (
+                        "Startup 完成；LQR 已接管。"
+                        if rows is None
+                        else "Startup 完成；录制继续。"
+                    )
+                if failed and previous_phase != Phase.FAILED and rows is not None:
+                    notice.content = "起身失败，录制已暂停；可保存已录轨迹。"
             else:
                 vx, wz, height = keys.update(dt if not failed else 0.0)
-            if not failed and previous_phase == Phase.READY:
+            if not waiting and not failed and previous_phase == Phase.READY:
                 try:
                     row = teacher.step(
                         height,
                         vx,
                         wz,
-                        rows is not None and clip_tick % round(1 / (FPS * dt)) == 0,
+                        record_frame,
                     )
-                    if rows is not None:
-                        clip_tick += 1
-                        if row is not None:
-                            rows.append(row)
                 except StopIteration:
                     failed = True
                     if rows is not None:
                         notice.content = (
                             "车体已倾倒，录制暂停。点击录制按钮保存已有轨迹。"
                         )
+            if rows is not None and d.time > advanced_from:
+                clip_tick += 1
+                if row is not None:
+                    row["phase"] = sample_phase.name
+                    rows.append(row)
             if n % 8 == 0:
                 mj.mj_forward(m, d)
                 scene.update_from_mjdata(d)
@@ -233,6 +253,8 @@ def main():
                 }[startup.phase]
                 if failed and startup.phase == Phase.READY:
                     status = "FALLEN — reset to continue"
+                if waiting:
+                    status = "已暂停 · 等待开始起身"
                 info.content = (
                     f"<b>{status}</b> · t={d.time:.1f}s<br>"
                     f"Command: vx={vx:+.2f} m/s, wz={wz:+.2f} rad/s, height={height:.3f} m<br>"

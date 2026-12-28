@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""World-model LQR trajectory warmup followed by standard wheel-leg PPO."""
+"""LQR trajectory warmup followed by shared recovery and velocity PPO."""
 from __future__ import annotations
 
 import argparse
@@ -19,10 +19,9 @@ from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls  # n
 from mjlab.utils.os import dump_yaml  # noqa: E402
 from supermimic.scripts.train_utils import setup_device  # noqa: E402
 
-from tasks.supermimic.ppo_warmup import (  # noqa: E402
-    MotionReference, list_motions, use_ppo_commands, warmup_reference,
-)
-from tasks.supermimic.warmup_critics import HORIZON  # noqa: E402
+from tasks.supermimic.mixed_recovery import configure_mixed  # noqa: E402
+from tasks.supermimic.simulation import configure_simulation  # noqa: E402
+from tasks.ppo.env_cfg import COMMAND_NAME  # noqa: E402
 
 LQR_RECORDINGS = Path(__file__).resolve().parents[1] / "lqr_recordings"
 
@@ -40,7 +39,11 @@ def main() -> None:
   parser.add_argument("--stage-switch-iter", type=int, default=2000,
                       help="Number of single-step trajectory collection iterations")
   parser.add_argument("--device", default=None)
+  parser.add_argument("--recovery-ratio", type=float, default=0.30,
+                      help="Probability of a folded start per PPO reset; 0 disables mixed training")
   args = parser.parse_args()
+  if not 0 <= args.recovery_ratio <= 1:
+    parser.error("--recovery-ratio must be in [0, 1]")
   if not 0 <= args.stage_switch_iter < args.max_iterations:
     parser.error("--stage-switch-iter must be nonnegative and smaller than --max-iterations")
   if min(args.num_envs, args.save_interval, args.log_interval) <= 0:
@@ -52,6 +55,9 @@ def main() -> None:
   motion_files = []
   references = []
   if args.stage_switch_iter:
+    from tasks.supermimic.ppo_warmup import MotionReference, list_motions, warmup_reference
+    from tasks.supermimic.warmup_critics import HORIZON
+
     try:
       motion_files = list_motions(args.motion_file)
       for motion_file in motion_files:
@@ -63,6 +69,9 @@ def main() -> None:
   agent = load_rl_cfg(task)
   env_cfg.scene.num_envs = args.num_envs
   env_cfg.seed = agent.seed
+  configure_simulation(env_cfg, training=True)
+  if args.recovery_ratio:
+    configure_mixed(env_cfg, args.recovery_ratio)
   agent.max_iterations = ppo_iterations
   agent.run_name = args.run_name
   agent.save_interval = args.save_interval
@@ -101,9 +110,22 @@ def main() -> None:
       warmup_dir = log_dir / "reference_warmup"
       warmup_dir.mkdir(exist_ok=False)
       runner.save(str(warmup_dir / "model_0.pt"), infos={"training_stage": "reference_warmup"})
-      use_ppo_commands(env)
-      print("[INFO] Reference checkpoint saved; switching to standard PPO command tracking")
-    runner.learn(num_learning_iterations=ppo_iterations, init_at_random_ep_len=True)
+      print("[INFO] Reference checkpoint saved")
+    if args.recovery_ratio:
+      from tasks.supermimic.recovery_poses import make_startup_bank
+
+      raw = env.unwrapped
+      cmd = raw.command_manager.get_term(COMMAND_NAME)
+      print(f"[INFO] Precomputing zero-torque landings: {cmd.cfg.settle_s:g} s per pose")
+      cmd.enable(make_startup_bank(raw.sim.mj_model, cmd.robot.joint_names, agent.seed))
+      print(f"[INFO] Mixed PPO: folded reset probability={args.recovery_ratio:g}, "
+            f"settled poses per env={len(cmd.poses)}, one shared reward")
+    if references or args.recovery_ratio:
+      env.unwrapped.command_manager.get_term(COMMAND_NAME).cfg.manual_control = False
+      env.reset()
+    # Randomizing episode age can leave a newly folded robot no time to rise.
+    runner.learn(num_learning_iterations=ppo_iterations,
+                 init_at_random_ep_len=not bool(args.recovery_ratio))
   finally:
     env.close()
 

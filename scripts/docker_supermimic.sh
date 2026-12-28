@@ -10,6 +10,7 @@ SM_SAVE_INTERVAL="${SM_SAVE_INTERVAL:-1000}"
 SM_LOG_INTERVAL="${SM_LOG_INTERVAL:-10}"
 SM_RUN_NAME="${SM_RUN_NAME:-wheelleg-sm}"
 SM_STAGE_SWITCH_ITER="${SM_STAGE_SWITCH_ITER:-2000}"
+SM_RECOVERY_RATIO="${SM_RECOVERY_RATIO:-0.30}"
 MOTION_FILE="${MOTION_FILE:-/workspace/wheellegged_supermimic_rl/lqr_recordings}"
 export SM_NUM_ENVS SM_MAX_ITERS SM_SAVE_INTERVAL SM_LOG_INTERVAL SM_RUN_NAME \
   SM_STAGE_SWITCH_ITER MOTION_FILE WANDB_MODE WANDB_API_KEY
@@ -25,4 +26,5 @@ export WANDB_MODE WANDB_API_KEY
     --max-iterations "$SM_MAX_ITERS" \
     --save-interval "$SM_SAVE_INTERVAL" \
     --log-interval "$SM_LOG_INTERVAL" \
-    --stage-switch-iter "$SM_STAGE_SWITCH_ITER"
+    --stage-switch-iter "$SM_STAGE_SWITCH_ITER" \
+    --recovery-ratio "$SM_RECOVERY_RATIO"

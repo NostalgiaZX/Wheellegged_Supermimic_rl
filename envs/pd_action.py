@@ -76,6 +76,11 @@ class WheelLegPDActionCfg(ActionTermCfg):
   # placeholders; identify them from real motor step-response data.
   motor_tau: float = 0.01          # seconds (~16 Hz bandwidth)
   motor_delay_ms: float = 5.0      # milliseconds (~1 physics step at dt=0.005)
+  # Optional per-world distributions. None keeps the legacy fixed model.
+  wheel_speed_gain_range: tuple[float, float] | None = None
+  motor_delay_steps_range: tuple[int, int] | None = None
+  leg_tau_ms_range: tuple[float, float] | None = None
+  wheel_tau_ms_range: tuple[float, float] | None = None
 
   def build(self, env) -> "WheelLegPDAction":
     return WheelLegPDAction(self, env)
@@ -136,6 +141,12 @@ class WheelLegPDAction(ActionTerm):
     if cfg.randomize_kd:
       lo, hi = cfg.kd_scale_range
       kd_env *= torch.rand_like(kd_env) * (hi - lo) + lo
+    if cfg.wheel_speed_gain_range is not None:
+      # Speed-loop P gain replaces (not multiplies) the generic Kd sample.
+      lo, hi = cfg.wheel_speed_gain_range
+      if not 0 < lo <= hi:
+        raise ValueError('Expected a positive wheel speed gain range')
+      kd_env[:, wheel_idx] = kd_env.new_empty((self.num_envs, len(wheel_idx))).uniform_(lo, hi)
     torque_scale = torch.ones_like(kp_env)
     if cfg.randomize_torque:
       lo, hi = cfg.torque_scale_range
@@ -188,6 +199,19 @@ class WheelLegPDAction(ActionTerm):
         if self._motor_tau > 0.0
         else 1.0
     )
+    self._motor_tau_ms = None
+    if cfg.leg_tau_ms_range is not None or cfg.wheel_tau_ms_range is not None:
+      if self._motor_tau <= 0:
+        raise ValueError('Randomized response requires the first-order motor model')
+      self._motor_tau_ms = self._raw_actions.new_full(self._raw_actions.shape, self._motor_tau * 1000)
+      for indices, bounds in ((leg_idx, cfg.leg_tau_ms_range), (wheel_idx, cfg.wheel_tau_ms_range)):
+        if bounds is not None:
+          lo, hi = bounds
+          if not 0 < lo <= hi:
+            raise ValueError('Expected a positive motor time constant range')
+          # One time constant per motor family per world, shared left/right.
+          self._motor_tau_ms[:, indices] = self._raw_actions.new_empty((self.num_envs, 1)).uniform_(lo, hi)
+      self._motor_alpha = -torch.expm1(-1000.0 * self._physics_dt / self._motor_tau_ms)
     self._motor_torque = torch.zeros_like(self._raw_actions)
     motor_delay_steps = (
         int(round(cfg.motor_delay_ms / 1000.0 / self._physics_dt))
@@ -195,6 +219,13 @@ class WheelLegPDAction(ActionTerm):
         else 0
     )
     self._motor_delay_steps = max(0, motor_delay_steps)
+    self._motor_lag = None
+    if cfg.motor_delay_steps_range is not None:
+      lo, hi = cfg.motor_delay_steps_range
+      if not 0 <= lo <= hi:
+        raise ValueError('Expected nonnegative motor delay steps')
+      self._motor_delay_steps = hi  # FIFO capacity, not the sampled delay.
+      self._motor_lag = torch.randint(lo, hi + 1, (self.num_envs, 1, 1), device=self.device)
     if self._motor_delay_steps > 0:
       self._motor_torque_fifo = torch.zeros(
           self.num_envs, self._motor_delay_steps + 1, self._dim,
@@ -293,9 +324,16 @@ class WheelLegPDAction(ActionTerm):
 
     # Motor torque-command delay (pure transport delay at physics substeps).
     if self._motor_torque_fifo is not None:
-      self._motor_torque_fifo[:, 1:, :].copy_(self._motor_torque_fifo[:, :-1, :])
+      previous = self._motor_torque_fifo[:, :-1, :]
+      # With a multi-substep delay the source overlaps the destination.
+      if self._motor_delay_steps > 1:
+        previous = previous.clone()
+      self._motor_torque_fifo[:, 1:, :].copy_(previous)
       self._motor_torque_fifo[:, 0, :].copy_(tau_cmd)
-      tau_cmd = self._motor_torque_fifo[:, self._motor_delay_steps, :]
+      if self._motor_lag is None:
+        tau_cmd = self._motor_torque_fifo[:, self._motor_delay_steps, :]
+      else:
+        tau_cmd = self._motor_torque_fifo.gather(1, self._motor_lag.expand(-1, 1, self._dim)).squeeze(1)
 
     # First-order motor response (exact zero-order-hold discretization).
     if self._motor_tau > 0.0:

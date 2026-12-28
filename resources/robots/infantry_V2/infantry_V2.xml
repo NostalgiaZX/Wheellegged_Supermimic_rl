@@ -112,26 +112,27 @@
           </body>
         </body>
       </body>
-      <!-- Passive guide rollers: centered Y-axis bearings, 20.5 mm radius. -->
+      <!-- Guide rollers share the drive wheels' priority. A longer solref
+           time constant makes their ground contact softer (40 vs 20 ms). -->
       <body name="usher1_Link" pos="0.2575 0.138 -0.015">
         <joint name="usher1_Joint" type="hinge" axis="0 1 0" limited="false" damping="0" frictionloss="0.001" />
         <inertial pos="0 0 0" mass="0.03" diaginertia="3.401875e-6 6.30375e-6 3.401875e-6" />
-        <geom name="usher1_Link_geom" type="cylinder" size="0.0205 0.005" quat="0.7071067811865476 -0.7071067811865475 0 0" condim="3" priority="1" friction="0.2 0 0" />
+        <geom name="usher1_Link_geom" type="cylinder" size="0.0205 0.005" quat="0.7071067811865476 -0.7071067811865475 0 0" condim="3" priority="0" solref="0.04 1" friction="0.2 0 0" />
       </body>
       <body name="usher2_Link" pos="0.2575 -0.138 -0.015">
         <joint name="usher2_Joint" type="hinge" axis="0 1 0" limited="false" damping="0" frictionloss="0.001" />
         <inertial pos="0 0 0" mass="0.03" diaginertia="3.401875e-6 6.30375e-6 3.401875e-6" />
-        <geom name="usher2_Link_geom" type="cylinder" size="0.0205 0.005" quat="0.7071067811865476 -0.7071067811865475 0 0" condim="3" priority="1" friction="0.2 0 0" />
+        <geom name="usher2_Link_geom" type="cylinder" size="0.0205 0.005" quat="0.7071067811865476 -0.7071067811865475 0 0" condim="3" priority="0" solref="0.04 1" friction="0.2 0 0" />
       </body>
       <body name="usher3_Link" pos="-0.2575 0.138 -0.015">
         <joint name="usher3_Joint" type="hinge" axis="0 1 0" limited="false" damping="0" frictionloss="0.001" />
         <inertial pos="0 0 0" mass="0.03" diaginertia="3.401875e-6 6.30375e-6 3.401875e-6" />
-        <geom name="usher3_Link_geom" type="cylinder" size="0.0205 0.005" quat="0.7071067811865476 -0.7071067811865475 0 0" condim="3" priority="1" friction="0.2 0 0" />
+        <geom name="usher3_Link_geom" type="cylinder" size="0.0205 0.005" quat="0.7071067811865476 -0.7071067811865475 0 0" condim="3" priority="0" solref="0.04 1" friction="0.2 0 0" />
       </body>
       <body name="usher4_Link" pos="-0.2575 -0.138 -0.015">
         <joint name="usher4_Joint" type="hinge" axis="0 1 0" limited="false" damping="0" frictionloss="0.001" />
         <inertial pos="0 0 0" mass="0.03" diaginertia="3.401875e-6 6.30375e-6 3.401875e-6" />
-        <geom name="usher4_Link_geom" type="cylinder" size="0.0205 0.005" quat="0.7071067811865476 -0.7071067811865475 0 0" condim="3" priority="1" friction="0.2 0 0" />
+        <geom name="usher4_Link_geom" type="cylinder" size="0.0205 0.005" quat="0.7071067811865476 -0.7071067811865475 0 0" condim="3" priority="0" solref="0.04 1" friction="0.2 0 0" />
       </body>
     </body>
   </worldbody>

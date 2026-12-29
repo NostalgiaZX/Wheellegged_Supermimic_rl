@@ -277,6 +277,28 @@ class WheelLegPDAction(ActionTerm):
     """Current clipped PD torques, shape (num_envs, 6)."""
     return self._torques
 
+  def motor_dr_context(self) -> torch.Tensor:
+    """19 fixed per-world motor features for the training-only dynamics model.
+
+    Gains and torque factors are fractional deviations from nominal. Time
+    constants and transport lag are in physics steps, not seconds. A disabled
+    lag or instantaneous motor is represented by zero.
+    """
+    legs, wheels = self._leg_idx, self._wheel_idx
+    tau_ms = self._motor_tau_ms
+    if tau_ms is None:
+      tau_ms = self._kp.new_full((self.num_envs, 2), max(0., self._motor_tau) * 1000.)
+    else:
+      tau_ms = torch.cat((tau_ms[:, legs[:1]], tau_ms[:, wheels[:1]]), dim=1)
+    lag = (self._kp.new_full((self.num_envs, 1), self._motor_delay_steps)
+           if self._motor_lag is None else self._motor_lag[:, :, 0].to(self._kp))
+    return torch.cat((
+        self._kp[:, legs] / self.cfg.leg_kp - 1.,
+        self._kd[:, legs] / self.cfg.leg_kd - 1.,
+        self._kd[:, wheels] / self.cfg.wheel_kd - 1.,
+        self._torque_scale - 1., tau_ms / (1000. * self._physics_dt), lag,
+    ), dim=1)
+
   @property
   def previous_actions(self) -> torch.Tensor:
     """Previous two raw actions: (num_envs, 2, 6), [t-1, t-2]."""

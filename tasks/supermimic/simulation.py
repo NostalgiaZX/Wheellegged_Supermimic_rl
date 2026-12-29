@@ -1,11 +1,67 @@
-"""Per-world model allocation and contact handling for the two-stage runner."""
+"""Simulation and domain randomization for the two-stage runner."""
 import mujoco
 import torch
 from mjlab.managers.event_manager import requires_model_fields
+from mjlab.utils.noise import UniformNoiseCfg
 
 from envs.mdp import dr
 from envs.robot_cfg import get_spec
-from tasks.ppo.env_cfg import ACTION_NAME
+from tasks.ppo.env_cfg import ACTION_NAME, COMMAND_NAME
+
+
+def _configure_training_randomization(cfg):
+  """SuperMimic training defaults. Edit ranges here, not in the standalone PPO task."""
+  # Physical parameters: sampled once per environment, retained across resets.
+  cfg.events['base_com'].params['ranges'] = {
+      0: (-0.02, 0.02), 1: (-0.02, 0.02), 2: (-0.02, 0.02),  # x/y/z offsets, m
+  }
+  cfg.events['base_mass_inertia'].params.update(
+      added_mass_range=(-1.0, 2.0),  # kg, base only, before scaling
+      inertia_range=(0.9, 1.1),     # shared mass/inertia scale per body
+  )
+  cfg.events['geom_restitution'].params['restitution_range'] = (0.6, 1.0)
+  friction = cfg.events['wheel_friction']
+  friction.func = _surface_friction
+  friction.params = dict(asset_cfg=friction.params['asset_cfg'], ranges=(0.5, 1.4),
+                         buckets=64, guide_ratio=0.2)
+  cfg.observations['critic'].terms['friction'].params['asset_cfg'].geom_names = 'l_wheel_Link_geom'
+
+  # Motor gains: independent per actuator. Wheel velocity P replaces generic Kd.
+  motor = cfg.actions[ACTION_NAME]
+  motor.randomize_kp = True
+  motor.kp_scale_range = (0.95, 1.05)
+  motor.randomize_kd = True
+  motor.kd_scale_range = (0.95, 1.05)
+  motor.wheel_speed_gain_range = (0.12, 0.24)
+  motor.randomize_torque = True
+  motor.torque_scale_range = (0.95, 1.05)
+  motor.randomize_default_pos = True
+  motor.default_pos_range = (-0.03, 0.03)  # rad
+
+  # Pre-PD action delay is off. Post-PD torque delay is shared by all 6 motors.
+  motor.randomize_action_delay = False
+  motor.delay_ms_range = (0.0, 10.0)  # inactive unless action delay is enabled
+  motor.motor_delay_steps_range = (1, 3)  # inclusive: 2.5, 5 or 7.5 ms at 400 Hz
+  motor.leg_tau_ms_range = (1.5, 3.5)
+  motor.wheel_tau_ms_range = (2.5, 5.0)
+
+  # Independent uniform sensor noise per frame, before observation scaling.
+  actor = cfg.observations['actor']
+  actor.enable_corruption = True
+  for name, amplitude in {
+      'base_ang_vel': 0.2,       # rad/s
+      'projected_gravity': 0.05,
+      'joint_pos': 0.02,         # rad
+      'joint_vel': 1.5,          # rad/s
+  }.items():
+    actor.terms[name].noise = UniformNoiseCfg(n_min=-amplitude, n_max=amplitude)
+
+  # Task sampling, separate from sensor noise. Also bounds the LQR references.
+  cmd = cfg.commands[COMMAND_NAME]
+  cmd.lin_vel_x_range = (-4.0, 4.0)
+  cmd.ang_vel_z_range = (-4.0, 4.0)
+  cmd.height_range = (0.10, 0.25)
+  cmd.resampling_time_range = (5.0, 5.0)
 
 
 def _training_spec():
@@ -57,14 +113,4 @@ def configure_simulation(cfg, *, training=False):
   cfg.events["base_mass_inertia"].func = _mass_inertia
   cfg.events["geom_restitution"].func = _restitution
   if training:
-    motor = cfg.actions[ACTION_NAME]
-    motor.wheel_speed_gain_range = (0.16, 0.24)
-    motor.motor_delay_steps_range = (1, 3)  # 2.5, 5 or 7.5 ms at 400 Hz
-    motor.leg_tau_ms_range = (1.5, 3.5)
-    motor.wheel_tau_ms_range = (3.0, 8.0)
-    friction = cfg.events['wheel_friction']
-    friction.func = _surface_friction
-    friction.params = dict(asset_cfg=friction.params['asset_cfg'], ranges=(0.5, 1.4),
-                           buckets=64, guide_ratio=0.2)
-    # The privileged coefficient must refer to the drive tire, not the chassis.
-    cfg.observations['critic'].terms['friction'].params['asset_cfg'].geom_names = 'l_wheel_Link_geom'
+    _configure_training_randomization(cfg)

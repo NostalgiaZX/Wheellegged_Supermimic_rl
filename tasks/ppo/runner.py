@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from mjlab.tasks.velocity.rl import VelocityOnPolicyRunner
 
+from envs.robot_cfg import ACTION_JOINT_NAMES
+
 
 class WheelLegOnPolicyRunner(VelocityOnPolicyRunner):
   """VelocityOnPolicyRunner with exporter metadata for the custom action term.
@@ -13,6 +15,16 @@ class WheelLegOnPolicyRunner(VelocityOnPolicyRunner):
   ``wheelleg_pd`` PD action term (6 motors), so we build equivalent metadata
   directly from the active action/observation configs.
   """
+
+  def save(self, path, infos=None):
+    # Serial and parallel actors have identical tensor shapes but different semantics.
+    super().save(path, infos={**(infos or {}), 'action_joint_names': list(ACTION_JOINT_NAMES)})
+
+  def load(self, path, load_cfg=None, strict=True, map_location=None):
+    infos = super().load(path, load_cfg=load_cfg, strict=strict, map_location=map_location)
+    if tuple((infos or {}).get('action_joint_names', ())) != ACTION_JOINT_NAMES:
+      raise ValueError('Not a parallel f0/20 checkpoint. Train a new parallel policy before playback.')
+    return infos
 
   def get_export_metadata(self, run_name: str) -> dict:
     env = self.env.unwrapped

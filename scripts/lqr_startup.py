@@ -1,4 +1,4 @@
-"""Firmware-style prone startup for the MuJoCo serial-leg model."""
+"""Firmware-style prone startup for the MuJoCo parallel-leg model."""
 
 from enum import Enum, auto
 import mujoco as mj
@@ -23,7 +23,7 @@ def reset_startup_pose(m, d, qa, folded_pose, rng):
         d.qpos[qa[i, 0]] += rotation
         d.qpos[m.joint(side + "20_Joint").qposadr[0]] += rotation
 
-    mj.mj_kinematics(m, d)
+    mj.mj_fwdPosition(m, d)  # Update geom poses too, not just body frames.
     floor = m.geom("teacher_floor").id
     lowest = np.inf
     for g in range(m.ngeom):
@@ -158,7 +158,11 @@ class ProneStartup:
         else:
             moment = np.clip(-38 * angle - 4 * angle_rate, -42, 42)
         wrench = np.stack((force, moment, np.zeros(2)), axis=1)
-        torque = (c.signs * np.einsum("ijk,ij->ik", jac, wrench)).ravel()
+        try:
+            torque = c.motor_torque(jac, wrench)
+        except StopIteration:
+            self.fail("Singular parallel linkage during startup")
+            return
         d.ctrl[:] = np.clip(torque, *m.actuator_ctrlrange.T)
         row = (
             c.sample(

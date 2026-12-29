@@ -1,9 +1,9 @@
 """PD control action term for the wheel-leg robot.
 
-Action semantics (same as ``~/rl_workspace/fudan_rl_wheel_leg/plane``):
+Parallel motor action semantics:
 
-    6 raw actions -> [lf0_Joint, lf1_Joint, l_wheel_Joint,
-                       rf0_Joint, rf1_Joint, r_wheel_Joint]
+    6 raw actions -> [lf0_Joint, l20_Joint, l_wheel_Joint,
+                       rf0_Joint, r20_Joint, r_wheel_Joint]
 
     leg joints (index 0, 1, 3, 4):   position PD
         q_target = q_default + pos_action_scale * a
@@ -26,6 +26,7 @@ import torch
 
 from mjlab.managers.action_manager import ActionTerm, ActionTermCfg
 
+from .parallel_kinematics import close_chain
 from .robot_cfg import (
   ACTION_JOINT_NAMES,
   LEG_ACTION_INDICES,
@@ -168,6 +169,12 @@ class WheelLegPDAction(ActionTerm):
     else:
       self._default_pos = self._default_joint_pos.clone()
     self._entity.data.default_joint_pos[:, self._joint_ids] = self._default_pos
+    # Defaults are randomized once per world. Cache the matching passive state
+    # here so partial resets need no solver or extra simulation steps.
+    data = self._entity.data
+    q, dq = close_chain(data.default_joint_pos, data.default_joint_vel, self._entity.joint_names)
+    data.default_joint_pos.copy_(q)
+    data.default_joint_vel.copy_(dq)
     self._pos_target = self._default_pos.clone()
     self._vel_target = torch.zeros_like(self._raw_actions)
     self._torques = torch.zeros_like(self._raw_actions)

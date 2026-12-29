@@ -12,19 +12,23 @@ import numpy as np
 import viser
 from mjviser import ViserMujocoScene
 
-ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MOTION = ROOT / "resources/motions/wheelleg_standing_100fps.npz"
-ROBOT = ROOT / "resources/robots/infantry_V2/infantry_V2.xml"
+from lqr_rollout import ACTION_JOINT_NAMES, RECORD_DIR, XML
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--motion-file", type=Path, default=DEFAULT_MOTION)
+    parser.add_argument("--motion-file", type=Path, help="Defaults to the newest parallel LQR clip")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8081)
     args = parser.parse_args()
 
+    if args.motion_file is None:
+        args.motion_file = max(RECORD_DIR.glob("*.npz"), key=lambda p: p.stat().st_mtime_ns, default=None)
+        if args.motion_file is None:
+            parser.error(f"No recordings in {RECORD_DIR}; provide --motion-file")
     with np.load(args.motion_file, allow_pickle=False) as motion:
+        if "action_joint_names" not in motion or tuple(motion["action_joint_names"]) != ACTION_JOINT_NAMES:
+            raise ValueError("Expected parallel f0/20/wheel action_joint_names")
         names = [n.decode() if isinstance(n, bytes) else str(n) for n in motion["joint_names"]]
         joints = motion["joint_pos"]
         root_pos = motion["root_pos_w"]
@@ -38,7 +42,7 @@ def main() -> None:
             or not np.allclose(np.linalg.norm(root_quat, axis=1), 1.0, atol=1e-4)):
         raise ValueError("Invalid motion dimensions, FPS, or pose values")
 
-    spec = mujoco.MjSpec.from_file(str(ROBOT))
+    spec = mujoco.MjSpec.from_file(str(XML))
     spec.worldbody.add_geom(name="reference_ground", type=mujoco.mjtGeom.mjGEOM_PLANE,
                             size=(1.2, 1.2, 0.01), rgba=(0.26, 0.30, 0.35, 1.0))
     model = spec.compile()
@@ -65,7 +69,7 @@ def main() -> None:
     with server.gui.add_folder("Reference pose"):
         server.gui.add_html(
             f"<b>{escape(args.motion_file.name)}</b><br>{frames} frames @ {fps:g} Hz<br>"
-            "Frame 0 is the target used by standing warmup. No PD, policy, or physics stepping."
+            "Parallel LQR reference. No PD, policy, or physics stepping."
         )
         slider = server.gui.add_slider("Frame", min=0, max=max(1, frames - 1), step=1,
                                        initial_value=0, disabled=frames == 1)

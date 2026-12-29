@@ -10,6 +10,11 @@ from scipy.optimize import least_squares
 
 ROOT = Path(__file__).resolve().parents[1]
 XML = ROOT / "resources/robots/infantry_V2/infantry_V2.xml"
+RECORD_DIR = ROOT / "lqr_recordings"
+ACTION_JOINT_NAMES = (
+    "lf0_Joint", "l20_Joint", "l_wheel_Joint",
+    "rf0_Joint", "r20_Joint", "r_wheel_Joint",
+)
 DEFAULT_GAIN = (
     ROOT.parent / "Wheel-Legged-Robot-2026/app/chassis_parameter/national_gold.h"
 )
@@ -19,6 +24,13 @@ GOLD_LEG_TRIM = (-10.825, 16.196, -8.7976, 1.9941, -0.2330)
 # XML's nominal upright IK is defined with the axle directly below the hip.
 # Transfer the *variation* of the Gold trim, not its encoder-frame constant.
 XML_TRIM_ZERO = np.polyval(GOLD_LEG_TRIM, 0.18 + 0.08725 - 0.06)
+# Static virtual-leg trim (rad) versus commanded height (m). Estimated from
+# the parallel plant's steady velocity bias at 0 and +0.021 rad trim.
+TRIM_HEIGHTS = (0.10, 0.125, 0.15, 0.18, 0.21, 0.23, 0.25)
+PARALLEL_LEG_TRIM = (0.068, 0.046, 0.032, 0.021, 0.016, 0.013, 0.011)
+# Measured steady yaw response is ~0.69 in the recording container and
+# ~0.79 on MuJoCo 3.4. Compensate the internal target, not recorded commands.
+YAW_FEEDFORWARD = 1.35
 
 
 def gains(path):
@@ -80,13 +92,17 @@ def setup(height, dt, *, prone=False):
     d = mj.MjData(m)
     height = STARTUP_HEIGHT if prone else height
     d.qpos[2] = height
+    if tuple(m.joint(i).name for i in m.actuator_trnid[:, 0]) != ACTION_JOINT_NAMES:
+        raise ValueError("Expected parallel f0/20/wheel motor order")
+    # Geometry coordinates, NOT motors. Local body rotations already include
+    # ref, so qpos gives physical angles directly.
     joints = [
         [m.joint(n).id for n in (s + "f0_Joint", s + "f1_Joint", s + "_wheel_Joint")]
         for s in SIDES
     ]
     qa = m.jnt_qposadr[joints]
     da = m.jnt_dofadr[joints]
-    passive = m.jnt_qposadr[
+    rear = m.jnt_qposadr[
         [
             j
             for j in range(m.njnt)
@@ -103,8 +119,6 @@ def setup(height, dt, *, prone=False):
     )
     if np.linalg.norm(ik.fun) > 1e-5:
         raise ValueError("height outside upright workspace")
-    for i, sign in enumerate((1, -1)):
-        d.qpos[qa[i, :2]] = sign * ik.x
     pairs = np.array(
         [
             [m.site(f"{s}_{p}_site{i}").id for p in ("front", "rear")]
@@ -114,18 +128,18 @@ def setup(height, dt, *, prone=False):
     )
 
     def residual(v):
-        d.qpos[passive] = v
+        d.qpos[rear] = v
         mj.mj_forward(m, d)
         return (d.site_xpos[pairs[:, 0]] - d.site_xpos[pairs[:, 1]]).ravel()
 
-    seed = np.zeros(len(passive))
-    for f in np.linspace(0, 1, 11):
+    seed = m.qpos0[rear]
+    for f in np.linspace(0, 1, 11)[1:]:
         for i, sign in enumerate((1, -1)):
-            d.qpos[qa[i, :2]] = f * sign * ik.x
+            d.qpos[qa[i, :2]] = (1 - f) * m.qpos0[qa[i, :2]] + f * sign * ik.x
         sol = least_squares(residual, seed, gtol=1e-12, max_nfev=500)
         seed = sol.x
     residual(seed)
-    if np.max(np.abs(sol.fun.reshape(-1, 3)[:, [0, 2]])) > 0.001:
+    if np.max(np.abs(sol.fun)) > 1e-7:
         raise ValueError(f"could not assemble closed chain: {sol.fun}")
     return m, d, qa, da, pairs
 
@@ -146,6 +160,35 @@ class Teacher:
         self.bid = m.body("base_Link_del").id
         self.mass = m.body_mass.sum()
         self.signs = np.array([[1], [-1]])
+        self.link_dofs = np.array([
+            [m.joint(s + suffix).dofadr[0] for suffix in (
+                "f0_Joint", "20_Joint", "f1_Joint",
+                "21_Joint" if s == "l" else "21_Link", "22_Joint", "23_Joint",
+            )] for s in SIDES
+        ])
+
+    def motor_torque(self, jacs, wrench):
+        """Map virtual work through both closed loops on each leg."""
+        m, d, _, _, pairs, _ = self.plant
+        # Differentiate site gaps in the base sagittal plane. The wheel is independent.
+        # C_a dq(f0,20) + C_p dq(f1,21,22,23) = 0.
+        plane = d.xmat[self.bid].reshape(3, 3).T[[0, 2]]
+        C = np.empty((2, 4, 6))
+        front = np.empty((3, m.nv))
+        rear = np.empty_like(front)
+        for i, (a, b) in enumerate(pairs):
+            side, loop = divmod(i, 2)
+            mj.mj_jacSite(m, d, front, None, a)
+            mj.mj_jacSite(m, d, rear, None, b)
+            C[side, 2 * loop : 2 * loop + 2] = plane @ (front - rear)[:, self.link_dofs[side]]
+        try:
+            knee = np.linalg.solve(C[:, :, 2:], -C[:, :, :2])[:, 0, :]
+        except np.linalg.LinAlgError as exc:
+            raise StopIteration("Singular parallel linkage") from exc
+        # tau_motor = (d q_geometry / d q_motor)^T J_geometry^T wrench.
+        tau = self.signs * np.einsum("ijk,ij->ik", jacs, wrench)
+        tau[:, :2] = tau[:, [0]] * [1, 0] + tau[:, [1]] * knee
+        return tau.ravel()
 
     def step(self, height, vx, yaw_rate, record=False):
         m, d, qa, da, _, K = self.plant
@@ -193,8 +236,9 @@ class Teacher:
         # Smooth velocity steps without accumulating a position or heading target.
         self.vref += np.clip(vref - self.vref, -1.5 * dt, 1.5 * dt)
         yaw_bound = 15 * max(0.0, 1.0 - abs(axle_vel) / 2.0)
-        wref = np.clip(yaw_rate, -yaw_bound, yaw_bound)
-        leg_ref = np.polyval(GOLD_LEG_TRIM, L) - XML_TRIM_ZERO
+        wref = np.clip(YAW_FEEDFORWARD * yaw_rate, -yaw_bound, yaw_bound)
+        trim = np.interp(height, TRIM_HEIGHTS, PARALLEL_LEG_TRIM)
+        leg_ref = np.polyval(GOLD_LEG_TRIM, L) - XML_TRIM_ZERO + trim
         ref = np.array(
             [
                 self.s,  # Match measured odometry: no displacement feedback.
@@ -261,7 +305,7 @@ class Teacher:
             180 * (roll - np.deg2rad(0.373)) + 18 * wx + turn_load
         )
         wrench = np.stack([support, u[2:], -u[:2]], axis=1)
-        tau = (signs * np.einsum("ijk,ij->ik", jacs, wrench)).ravel()
+        tau = self.motor_torque(jacs, wrench)
         d.ctrl[:] = np.clip(tau, *m.actuator_ctrlrange.T)
         row = (
             self.sample(
@@ -392,8 +436,11 @@ def main():
             "joint_vel",
         )
     }
-    np.savez_compressed(a.out / "motion.npz", fps=100.0, joint_names=names, **motion)
-    np.savez_compressed(a.out / "trace.npz", **values)
+    np.savez_compressed(a.out / "motion.npz", fps=100.0, joint_names=names,
+                        time=values["time"], command=values["command"],
+                        command_names=["height", "vx", "wz"],
+                        action_joint_names=ACTION_JOINT_NAMES, **motion)
+    np.savez_compressed(a.out / "trace.npz", action_joint_names=ACTION_JOINT_NAMES, **values)
     (a.out / "summary.json").write_text(json.dumps(summary, indent=2))
     print(summary)
     return 0 if ok else 2

@@ -6,7 +6,8 @@ recorded active-joint trajectories under known motor torques (single-joint or
 whole-robot bench data, base can be prescribed).
 
 Data format (npz):
-  torque          (T, 6)   applied motor torques [lf0, lf1, l_wheel, rf0, rf1, r_wheel] (Nm)
+  torque          (T, 6)   applied motor torques [lf0, l20, l_wheel, rf0, r20, r_wheel] (Nm)
+  joint_names     (6,)     optional full joint names in that order (not legacy f1 data)
   joint_pos       (T, 6)   active joint positions [rad] (same order)
   joint_vel       (T, 6)   active joint velocities [rad/s] (optional)
   time            (T,)     seconds (optional; else --control-dt)
@@ -32,11 +33,15 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import mujoco
 import numpy as np
+import torch
 from scipy.optimize import least_squares
 
+from envs.parallel_kinematics import close_chain
 from envs.robot_cfg import (
   ACTION_JOINT_NAMES,
+  ACTUATOR_NAMES,
   DEFAULT_BASE_HEIGHT,
+  DEFAULT_JOINT_ANGLES,
   LEG_TORQUE_LIMIT,
   ROBOT_XML,
   WHEEL_TORQUE_LIMIT,
@@ -101,12 +106,18 @@ def simulate(
       [LEG_TORQUE_LIMIT if i in (0, 1, 3, 4) else WHEEL_TORQUE_LIMIT for i in range(6)]
   )
   d = mujoco.MjData(m)
-  d.qpos[:] = 0.0
   d.qpos[0:7] = [0.0, 0.0, DEFAULT_BASE_HEIGHT, 1.0, 0.0, 0.0, 0.0]
-  for j, adr in enumerate(q_adr):
-    d.qpos[adr] = q_init[j]
-  for j, adr in enumerate(v_adr):
-    d.qvel[adr] = qd_init[j]
+  # The standalone MJCF has a free root followed by scalar hinges in XML order.
+  names = tuple(m.joint(i).name for i in range(1, m.njnt))
+  d.qpos[7:] = [DEFAULT_JOINT_ANGLES[name] for name in names]
+  d.qpos[q_adr] = q_init
+  d.qvel[v_adr] = qd_init
+  q, dq = close_chain(torch.from_numpy(d.qpos[None, 7:]), torch.from_numpy(d.qvel[None, 6:]), names)
+  d.qpos[7:] = q[0].numpy()
+  d.qvel[6:] = dq[0].numpy()
+  motor_ids = [m.actuator(name).id for name in ACTUATOR_NAMES]
+  if tuple(m.joint(i).name for i in m.actuator_trnid[motor_ids, 0]) != tuple(ACTION_JOINT_NAMES):
+    raise ValueError("XML motor targets do not match the parallel six-axis order")
   if root is not None:
     _set_root(d, root, 0)
   mujoco.mj_forward(m, d)
@@ -115,6 +126,9 @@ def simulate(
   out_q = np.zeros((T, len(q_adr)))
   out_qd = np.zeros_like(out_q)
   for k in range(T):
+    # The measured first sample is the reset state, before torque[0] acts.
+    out_q[k] = d.qpos[q_adr]
+    out_qd[k] = d.qvel[v_adr]
     if root is not None:
       _set_root(d, root, k)
     src = max(0, k - delay_steps)
@@ -127,11 +141,8 @@ def simulate(
         # fixed-base bench: keep root at origin pose
         d.qpos[0:7] = [0.0, 0.0, DEFAULT_BASE_HEIGHT, 1.0, 0.0, 0.0, 0.0]
         d.qvel[0:6] = 0.0
-      # motor actuators are in ACTION_JOINT_NAMES order in the XML
-      d.ctrl[:] = tau
+      d.ctrl[motor_ids] = tau
       mujoco.mj_step(m, d)
-    out_q[k] = d.qpos[q_adr]
-    out_qd[k] = d.qvel[v_adr]
   return out_q, out_qd
 
 
@@ -225,7 +236,7 @@ def synthetic_data(seed=0, T=150, dt=0.005, decimation=2):
     m.dof_damping[adr] = true["damping"][j]
     m.dof_frictionloss[adr] = true["frictionloss"][j]
     m.dof_armature[adr] = true["armature"][j]
-  q0 = np.array([0.2, 0.4, 0.0, -0.2, -0.4, 0.0])
+  q0 = np.array([DEFAULT_JOINT_ANGLES[name] for name in ACTION_JOINT_NAMES])
   qd0 = np.zeros(6)
   # Smooth random torque excitation (legs a few Nm, wheels < 0.5 Nm).
   t = np.arange(T) * dt * decimation
@@ -257,7 +268,7 @@ def main() -> None:
       raise SystemExit(f"unknown parameter {p}; valid: {PARAM_NAMES}")
 
   if args.synthetic:
-    torque, q, qd, true = synthetic_data()
+    torque, q, qd, true = synthetic_data(dt=args.dt, decimation=args.decimation)
     params, stats = identify(
         torque, q, qd, dt=args.dt, decimation=args.decimation,
         delay_steps=args.delay_steps, param_set=param_set, max_nfev=args.max_nfev,
@@ -268,9 +279,14 @@ def main() -> None:
   if not args.data:
     raise SystemExit("provide --data or --synthetic")
   data = np.load(args.data)
+  if "joint_names" in data and tuple(data["joint_names"].astype(str)) != tuple(ACTION_JOINT_NAMES):
+    raise SystemExit(f"expected parallel joint_names in order: {ACTION_JOINT_NAMES}")
   torque = np.asarray(data["torque"], dtype=np.float64)
   q = np.asarray(data["joint_pos"], dtype=np.float64)
   qd = np.asarray(data["joint_vel"], dtype=np.float64) if "joint_vel" in data else None
+  if (torque.ndim != 2 or torque.shape[1] != len(ACTION_JOINT_NAMES) or
+      q.shape != torque.shape or (qd is not None and qd.shape != torque.shape)):
+    raise SystemExit("torque, joint_pos and optional joint_vel must all have shape (T, 6)")
   time = data["time"] if "time" in data else None
   decimation = args.decimation
   if time is not None and len(time) > 1:

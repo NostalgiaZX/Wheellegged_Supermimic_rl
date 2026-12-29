@@ -5,7 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 import numpy as np
 import mujoco as mj
-from lqr_rollout import GUIDE_JOINTS
+from lqr_rollout import ACTION_JOINT_NAMES, GUIDE_JOINTS
 
 FPS = 100
 
@@ -23,6 +23,7 @@ def save_clip(folder, rows, names, reason):
             f,
             fps=FPS,
             joint_names=names,
+            action_joint_names=ACTION_JOINT_NAMES,
             command_names=["height", "vx", "wz"],
             sim_start_time=start,
             stop_reason=reason,
@@ -36,6 +37,8 @@ class Replay:
 
     def __init__(self, path, model, names):
         with np.load(path, allow_pickle=False) as clip:
+            if "action_joint_names" not in clip or tuple(clip["action_joint_names"]) != ACTION_JOINT_NAMES:
+                raise ValueError("Expected parallel f0/20/wheel action_joint_names")
             self.fps = float(clip["fps"].item())
             labels = [
                 n.decode() if isinstance(n, bytes) else str(n)

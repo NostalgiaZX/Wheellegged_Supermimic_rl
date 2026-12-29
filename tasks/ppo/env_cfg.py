@@ -33,6 +33,7 @@ from envs.mdp.terminations import SustainedBadOrientation
 from envs.pd_action import WheelLegPDActionCfg
 from envs.robot_cfg import (
   ACTION_JOINT_NAMES,
+  GEOMETRY_JOINT_NAMES,
   DEFAULT_BASE_HEIGHT,
   LEG_JOINT_NAMES,
   ROBOT_NAME,
@@ -191,6 +192,7 @@ def _reward_term(
 def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   """Create the fudan-plane-derived mjlab environment configuration."""
   robot = get_robot_cfg()
+  geometry_cfg = SceneEntityCfg(ROBOT_NAME, joint_names=GEOMETRY_JOINT_NAMES, preserve_order=True)
   leg_cfg = SceneEntityCfg(ROBOT_NAME, joint_names=LEG_JOINT_NAMES, preserve_order=True)
   active_cfg = SceneEntityCfg(
       ROBOT_NAME, joint_names=ACTION_JOINT_NAMES, preserve_order=True
@@ -241,7 +243,7 @@ def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       rw.base_height, 3.0, clip=3.0, command_name=COMMAND_NAME,
       half_reward_error_m=0.06,
     ),
-    "nominal_state": _reward_term(rw.nominal_state, -1.0, asset_cfg=leg_cfg),
+    "nominal_state": _reward_term(rw.nominal_state, -1.0, asset_cfg=geometry_cfg),
     # Left/right symmetry alone cannot see both legs bracing forward together.
     "support_offset": _reward_term(
       rw.support_offset, -0.5, clip=1.0,
@@ -265,7 +267,7 @@ def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     "action_rate": _reward_term(rw.action_rate, -0.01),
     "action_smooth": _reward_term(rw.action_smooth, -0.030),
     "collision": _reward_term(rw.collision, -1.0),
-    "dof_pos_limits": _reward_term(rw.dof_pos_limits, -1.0, asset_cfg=leg_cfg),
+    "dof_pos_limits": _reward_term(rw.dof_pos_limits, -1.0, asset_cfg=geometry_cfg),
   }
 
   events = {

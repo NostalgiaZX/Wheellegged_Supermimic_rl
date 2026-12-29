@@ -33,17 +33,9 @@ import torch
 
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 
-_DEFAULT_ASSET_CFG = SceneEntityCfg("robot", preserve_order=True)
-LEG_JOINTS = ("lf0_Joint", "lf1_Joint", "rf0_Joint", "rf1_Joint")
-ACTIVE_JOINTS = (
-    "lf0_Joint",
-    "lf1_Joint",
-    "l_wheel_Joint",
-    "rf0_Joint",
-    "rf1_Joint",
-    "r_wheel_Joint",
-)
+from envs.robot_cfg import ACTION_JOINT_NAMES, GEOMETRY_JOINT_NAMES, LEG_JOINT_NAMES
 
+_DEFAULT_ASSET_CFG = SceneEntityCfg("robot", preserve_order=True)
 DEFAULT_TRACKING_SIGMA = 0.25
 NOMINAL_L1 = 0.175
 NOMINAL_L2 = 0.208
@@ -188,7 +180,7 @@ def support_offset(env, asset_cfg: SceneEntityCfg) -> torch.Tensor:
 def nominal_state(
     env,
     asset_cfg: SceneEntityCfg = SceneEntityCfg(
-        "robot", joint_names=LEG_JOINTS, preserve_order=True
+        "robot", joint_names=GEOMETRY_JOINT_NAMES, preserve_order=True
     ),
     l1: float = NOMINAL_L1,
     l2: float = NOMINAL_L2,
@@ -242,7 +234,7 @@ def orientation(env, asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG) -> torch.Te
 def dof_vel(
     env,
     asset_cfg: SceneEntityCfg = SceneEntityCfg(
-        "robot", joint_names=LEG_JOINTS, preserve_order=True
+        "robot", joint_names=LEG_JOINT_NAMES, preserve_order=True
     ),
 ) -> torch.Tensor:
   v = _robot(env, asset_cfg).data.joint_vel[:, asset_cfg.joint_ids]
@@ -252,7 +244,7 @@ def dof_vel(
 def dof_acc(
     env,
     asset_cfg: SceneEntityCfg = SceneEntityCfg(
-        "robot", joint_names=ACTIVE_JOINTS, preserve_order=True
+        "robot", joint_names=ACTION_JOINT_NAMES, preserve_order=True
     ),
 ) -> torch.Tensor:
   a = _robot(env, asset_cfg).data.joint_acc[:, asset_cfg.joint_ids]
@@ -281,7 +273,7 @@ def action_smooth(env, leg_action_indices=(0, 1, 3, 4)) -> torch.Tensor:
 def dof_pos_limits(
     env,
     asset_cfg: SceneEntityCfg = SceneEntityCfg(
-        "robot", joint_names=LEG_JOINTS, preserve_order=True
+        "robot", joint_names=GEOMETRY_JOINT_NAMES, preserve_order=True
     ),
 ) -> torch.Tensor:
   asset = _robot(env, asset_cfg)

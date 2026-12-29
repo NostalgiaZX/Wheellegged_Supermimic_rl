@@ -1,6 +1,8 @@
 """One PPO objective for random folded starts and ordinary velocity tracking."""
 from __future__ import annotations
 
+from envs.parallel_kinematics import close_chain
+
 from dataclasses import dataclass
 import math
 
@@ -173,6 +175,9 @@ class MixedCommand(WheelLegCommand):
       states.append(torch.cat((data.root_link_pose_w, data.root_link_vel_w,
                                data.joint_pos, data.joint_vel), dim=1))
     self.poses = torch.stack(states)
+    # Ground contact and soft constraints introduce drift during settling.
+    q, dq = self.poses[..., 13:].chunk(2, dim=-1)
+    self.poses[..., 13:] = torch.cat(close_chain(q, dq, self.robot.joint_names), dim=-1)
     if not torch.isfinite(self.poses).all():
       raise ValueError('Non-finite physical state during passive recovery initialization')
     self.enabled = True

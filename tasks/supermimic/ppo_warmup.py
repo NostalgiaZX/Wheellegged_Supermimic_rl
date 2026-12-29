@@ -18,8 +18,9 @@ from torch.nn import functional as F
 
 from mjlab.utils.lab_api.math import quat_apply_inverse
 
+from envs.parallel_kinematics import close_chain
 from envs.robot_cfg import ACTION_JOINT_NAMES, LEG_JOINT_NAMES
-from tasks.ppo.env_cfg import COMMAND_NAME
+from tasks.ppo.env_cfg import ACTION_NAME, COMMAND_NAME
 from .warmup_critics import HORIZON, MimicValue, RealValueWarmup
 
 
@@ -40,6 +41,8 @@ class MotionReference:
         return [n.decode() if isinstance(n, bytes) else str(n) for n in motion[key]]
 
       names = labels("joint_names")
+      if 'action_joint_names' not in motion or tuple(labels('action_joint_names')) != ACTION_JOINT_NAMES:
+        raise ValueError(f"Expected parallel LQR motor order {ACTION_JOINT_NAMES}; re-record {path}")
       command_names = labels("command_names")
       fps = float(motion["fps"].item())
       pos = motion["root_pos_w"]
@@ -91,8 +94,8 @@ class WarmupWorldModel(nn.Module):
   def __init__(self, context_dim: int) -> None:
     super().__init__()
     self.net = nn.Sequential(
-        nn.Linear(125 + 4 + context_dim + 6, 256), nn.ELU(),
-        nn.Linear(256, 256), nn.ELU(), nn.Linear(256, 20),
+        nn.Linear(125 + 4 + context_dim + 6, 384), nn.ELU(),
+        nn.Linear(384, 256), nn.ELU(), nn.Linear(256, 20),
     )
     nn.init.zeros_(self.net[-1].weight)
     nn.init.zeros_(self.net[-1].bias)
@@ -157,6 +160,7 @@ def _reference_resets(raw, references, clip_ids):
     ordered.append(ref.initial_joints[:, [ref.joint_names.index(n) for n in names]])
   roots = raw.scene.env_origins.new_tensor(np.stack([ref.initial_root for ref in references]))
   joints = robot.data.default_joint_pos.new_tensor(np.stack(ordered))
+  joints = torch.stack(close_chain(joints[:, 0], joints[:, 1], names), dim=1)
 
   def reset_root(env, env_ids, **_):
     # index_select returns a copy so adding origins cannot shift the recording.
@@ -245,7 +249,14 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
   if h.shape[1:] != (5, 25) or obs["critic"].shape[-1] != 141:
     raise ValueError("Reference warmup requires the PPO (5,25) actor and 141-D critic layout")
 
-  model = WarmupWorldModel(dr.shape[-1]).to(h.device)
+  # Motor DR is sampled once per world, not per episode. Look up replay rows
+  # by world ID instead of duplicating the same constants in every replay slot.
+  motor_dr = raw.action_manager.get_term(ACTION_NAME).motor_dr_context().detach()
+  if motor_dr.shape != (n, 19) or not torch.isfinite(motor_dr).all():
+    raise ValueError('Expected 19 finite motor parameters per environment')
+  model = WarmupWorldModel(dr.shape[-1] + motor_dr.shape[-1]).to(h.device)
+  print(f'[INFO] World model: {model.net[0].in_features} inputs '
+        f'(DR: {dr.shape[-1]} physical + {motor_dr.shape[-1]} motor), 20 state outputs')
   mimic = MimicValue(dr.shape[-1]).to(h.device)
   mimic_opt = torch.optim.Adam(mimic.parameters(), lr=2e-4)
   real_value = RealValueWarmup(runner)
@@ -305,8 +316,11 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
     ids = ids[replay[-1][ids]]
     if ids.numel() == 0:
       continue
-    hist, root, ctx, applied, next_sensor, ref_frame, ref_end = (x[ids] for x in replay[:-1])
-    model_loss = F.smooth_l1_loss(model(hist, root, ctx, applied), next_sensor)
+    hist, root, ctx, policy_action, sim_next_state, ref_frame, ref_end = (x[ids] for x in replay[:-1])
+    world_ids = ids % n
+    model_ctx = torch.cat((ctx, motor_dr[world_ids]), dim=1)
+    # The simulator was driven by this pre-PD action, not by the LQR torque.
+    model_loss = F.smooth_l1_loss(model(hist, root, model_ctx, policy_action), sim_next_state)
     model_opt.zero_grad(set_to_none=True)
     model_loss.backward()
     nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -335,9 +349,9 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
       valid = next_frame <= ref_end
       index = torch.minimum(next_frame, ref_end)
       mean = actor({"actor": hist}).clamp(-limit, limit)
-      predicted = model(hist, root, ctx, mean)
+      predicted = model(hist, root, model_ctx, mean)
       hist, root = model.advance(hist, predicted, mean, scaled_commands[index])
-      error = _tracking_loss(predicted, reference_state[index], default_q[ids % n], mean)
+      error = _tracking_loss(predicted, reference_state[index], default_q[world_ids], mean)
       # Positive bounded reward: a failure can't improve return by ending costs.
       imitation = torch.where(valid, raw.step_dt / (1.0 + error), 0.)
       ret = ret + gamma**(offset - 1) * alive * imitation

@@ -1,18 +1,10 @@
-"""wheel-leg (infantry_V2) robot configuration for mjlab.
-
-Derived from ``~/rl_workspace/fudan_rl_wheel_leg``:
-  * plane task config: ``plane/wheel_legged_gym/envs/wheel_legged/wheel_legged_config.py``
-  * MuJoCo model: ``mujoco/assert_now/infantry_binglian_yuntai/infantry_V2/meshes/mjmodel.xml``
-
-The source XML has 10 <motor> actuators. Only the first six are real actuators
-(4 leg joints + 2 wheel joints); the other four (l20/r20 + two loop tendons) are
-removed in ``resources/robots/infantry_V2/infantry_V2.xml``.  The four equality
-constraints that form the closed chain are preserved.
+"""Parallel wheel-leg robot: two coaxial motors and two closed loops per leg.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from xml.etree import ElementTree
 
 import mujoco
 
@@ -23,30 +15,22 @@ ROBOT_NAME = "robot"
 PACKAGE_ROOT = Path(__file__).resolve().parent.parent
 ROBOT_XML = PACKAGE_ROOT / "resources" / "robots" / "infantry_V2" / "infantry_V2.xml"
 
-# Fudan's DOF_NAMES / first-six XML actuator order.
+# XML torque and policy order, independent of the kinematic tree order.
 ACTION_JOINT_NAMES = (
-    "lf0_Joint",
-    "lf1_Joint",
-    "l_wheel_Joint",
-    "rf0_Joint",
-    "rf1_Joint",
-    "r_wheel_Joint",
+    "lf0_Joint", "l20_Joint", "l_wheel_Joint",
+    "rf0_Joint", "r20_Joint", "r_wheel_Joint",
 )
-LEG_JOINT_NAMES = ("lf0_Joint", "lf1_Joint", "rf0_Joint", "rf1_Joint")
-WHEEL_JOINT_NAMES = ("l_wheel_Joint", "r_wheel_Joint")
-# action-vector indices (0-based): legs are [lf0, lf1, rf0, rf1], wheels [l, r]
 LEG_ACTION_INDICES = (0, 1, 3, 4)
 WHEEL_ACTION_INDICES = (2, 5)
+LEG_JOINT_NAMES = tuple(ACTION_JOINT_NAMES[i] for i in LEG_ACTION_INDICES)
+WHEEL_JOINT_NAMES = tuple(ACTION_JOINT_NAMES[i] for i in WHEEL_ACTION_INDICES)
+GEOMETRY_JOINT_NAMES = ("lf0_Joint", "lf1_Joint", "rf0_Joint", "rf1_Joint")
+ACTUATOR_NAMES = ("act_lf0", "act_l20", "act_lw", "act_rf0", "act_r20", "act_rw")
 
-ACTUATOR_NAMES = ("act_lf0", "act_lf1", "act_lw", "act_rf0", "act_rf1", "act_rw")
-
+# Include passive hinges. MJCF ref is the closed nominal pose, not all zeros.
 DEFAULT_JOINT_ANGLES = {
-    "lf0_Joint": 0.2,
-    "lf1_Joint": 0.4,
-    "l_wheel_Joint": 0.0,
-    "rf0_Joint": -0.2,
-    "rf1_Joint": -0.4,
-    "r_wheel_Joint": 0.0,
+    j.attrib["name"]: float(j.get("ref", "0"))
+    for j in ElementTree.parse(ROBOT_XML).iterfind("worldbody//joint")
 }
 
 # Height of the base body origin when the wheels touch the floor with the default
@@ -89,7 +73,7 @@ def get_robot_cfg() -> EntityCfg:
     init_state = EntityCfg.InitialStateCfg(
         pos=(0.0, 0.0, DEFAULT_BASE_HEIGHT),
         rot=(1.0, 0.0, 0.0, 0.0),
-        joint_pos={**DEFAULT_JOINT_ANGLES, ".*": 0.0},
+        joint_pos=DEFAULT_JOINT_ANGLES.copy(),
         joint_vel={".*": 0.0},
     )
     return EntityCfg(

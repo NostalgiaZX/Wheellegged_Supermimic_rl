@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import mujoco
 import numpy as np
 
-from envs.robot_cfg import ROBOT_XML
+from envs.robot_cfg import DEFAULT_BASE_HEIGHT, DEFAULT_JOINT_ANGLES, ROBOT_XML
 
 
 def qacc_after_one_step(sr: float, dt: float) -> np.ndarray:
@@ -22,16 +22,11 @@ def qacc_after_one_step(sr: float, dt: float) -> np.ndarray:
   m.opt.timestep = dt
   m.eq_solref[:, 0] = sr
   d = mujoco.MjData(m)
-  d.qpos[:] = 0
-  d.qpos[0:7] = [0.0, 0.0, 0.18, 1.0, 0.0, 0.0, 0.0]
-  for name, val in {
-      "lf0_Joint": 0.2,
-      "lf1_Joint": 0.4,
-      "rf0_Joint": -0.2,
-      "rf1_Joint": -0.4,
-  }.items():
-    j = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, name)
-    d.qpos[m.jnt_qposadr[j]] = val
+  d.qpos[2] = DEFAULT_BASE_HEIGHT
+  for name, val in DEFAULT_JOINT_ANGLES.items():
+    d.joint(name).qpos[0] = val
+  # At exact closure in free fall the solref correction would be zero.
+  d.joint("l20_Joint").qpos[0] += 1e-3
   mujoco.mj_step(m, d)
   return d.qacc[:3].copy()
 

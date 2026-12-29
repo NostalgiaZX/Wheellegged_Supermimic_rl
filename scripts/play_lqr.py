@@ -12,7 +12,7 @@ import numpy as np
 import viser
 from mjviser import ViserMujocoScene
 
-from lqr_rollout import DEFAULT_GAIN, ROOT, Teacher, gains, setup
+from lqr_rollout import DEFAULT_GAIN, RECORD_DIR, ROOT, Teacher, gains, setup
 from lqr_clips import FPS, Replay, save_clip
 from lqr_startup import Phase, ProneStartup, reset_startup_pose
 from wheelleg_teleop import TeleopState, install_teleop_routes
@@ -27,7 +27,7 @@ def main():
     p.add_argument("--yaw-vel", type=float, default=1.0, help="A/D yaw rate (rad/s)")
     p.add_argument("--height-rate", type=float, default=0.10, help="J/K rate (m/s)")
     p.add_argument("--gain", type=Path, default=DEFAULT_GAIN)
-    p.add_argument("--record-dir", type=Path, default=ROOT / "lqr_recordings")
+    p.add_argument("--record-dir", type=Path, default=RECORD_DIR)
     p.add_argument(
         "--startup-seed", type=int, help="Reproduce the sequence of random reset poses"
     )

@@ -48,24 +48,12 @@ services:
     tty: true
     command: bash
 
-  # Smoke-test the PPO environment shared by both training entry points.
+  # Smoke-test the wheel-leg environment.
   smoke:
     <<: *common
     container_name: wheelleg-smoke
     restart: "no"
     command: python scripts/smoke_test.py
-
-  # PPO / mjlab velocity training (fudan plane port).
-  ppo:
-    <<: *common
-    container_name: wheelleg-ppo
-    restart: "no"
-    command: >
-      python scripts/train_ppo.py ${TASK:-Mjlab-Velocity-Flat-WheelLeg}
-      --env.scene.num-envs ${NUM_ENVS:-1024}
-      --agent.max-iterations ${MAX_ITERS:-5000}
-      --agent.save-interval ${SAVE_INTERVAL:-100}
-      --agent.run-name ${RUN_NAME:-wheelleg-ppo}
 
   # PPO viewer + manual WSAD/JK teleop (Viser on http://localhost:8080).
   play:
@@ -81,8 +69,9 @@ services:
       --checkpoint-file ${CHECKPOINT_FILE:-latest}
       --num-envs ${PLAY_NUM_ENVS:-1}
       --viewer ${PLAY_VIEWER:-viser}
+      --reset-mode ${PLAY_RESET_MODE:-folded}
 
-  # LQR trajectory world-model warmup followed by standard PPO.
+  # Motion reference warmup followed by mixed recovery/velocity PPO.
   supermimic:
     <<: *common
     container_name: wheelleg-supermimic
@@ -90,9 +79,10 @@ services:
     command: >
       python scripts/train_supermimic.py
       --num-envs ${SM_NUM_ENVS:-64}
-      --motion-file ${MOTION_FILE:-/workspace/wheellegged_supermimic_rl/lqr_recordings}
+      --motion-file ${MOTION_FILE:-/workspace/wheellegged_supermimic_rl/motion_recordings}
       --run-name ${SM_RUN_NAME:-wheelleg-sm}
       --max-iterations ${SM_MAX_ITERS:-4000}
       --save-interval ${SM_SAVE_INTERVAL:-1000}
       --log-interval ${SM_LOG_INTERVAL:-10}
       --stage-switch-iter ${SM_STAGE_SWITCH_ITER:-2000}
+      --recovery-ratio ${SM_RECOVERY_RATIO:-0.30}

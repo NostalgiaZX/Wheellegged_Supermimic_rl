@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and step the PPO environment shared by both training entry points."""
+"""Build and step the wheel-leg training environment."""
 from __future__ import annotations
 
 import os

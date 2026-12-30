@@ -96,7 +96,7 @@ def main() -> None:
     })
     print(f"[INFO] LQR references: {len(references)} clip(s), independently sampled per environment")
   print(f"[INFO] {task}; envs={args.num_envs}; logs={log_dir}; "
-        f"warmup_steps={args.stage_switch_iter}, standalone_ppo_updates={ppo_iterations}")
+        f"warmup_steps={args.stage_switch_iter}, ppo_updates={ppo_iterations}")
 
   device = setup_device(args.device)
   env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg=env_cfg, device=device),

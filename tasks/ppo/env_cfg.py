@@ -347,8 +347,7 @@ def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     actions={
       ACTION_NAME: WheelLegPDActionCfg(
         entity_name=ROBOT_NAME,
-        # Fudan plane DR: Kp/Kd/torque/default pose randomized per env; action
-        # delay is supported but off by default (same as fudan plane config).
+        # Kp/Kd/torque/default pose randomized per environment.
         randomize_kp=True,
         kp_scale_range=(0.95, 1.05),
         randomize_kd=True,
@@ -357,8 +356,6 @@ def make_wheelleg_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         torque_scale_range=(0.95, 1.05),
         randomize_default_pos=True,
         default_pos_range=(-0.03, 0.03),
-        randomize_action_delay=False,
-        delay_ms_range=(0.0, 10.0),
       ),
     },
     commands={

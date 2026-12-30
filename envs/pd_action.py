@@ -20,7 +20,6 @@ physics substep from the current joint state, exactly like the original env.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 
 import torch
 
@@ -68,16 +67,9 @@ class WheelLegPDActionCfg(ActionTermCfg):
   torque_scale_range: tuple[float, float] = (0.95, 1.05)
   randomize_default_pos: bool = True
   default_pos_range: tuple[float, float] = (-0.03, 0.03)
-  randomize_action_delay: bool = False
-  delay_ms_range: tuple[float, float] = (0.0, 10.0)
 
-  # --- First-order motor model + motor torque-command delay (initial placeholders).
-  # Torque output follows  d(tau)/dt = (tau_cmd_delayed - tau) / motor_tau.
-  # Set motor_tau <= 0 or motor_delay_ms <= 0 to disable. Values are initial
-  # placeholders; identify them from real motor step-response data.
-  motor_tau: float = 0.01          # seconds (~16 Hz bandwidth)
-  motor_delay_ms: float = 5.0      # milliseconds (~1 physics step at dt=0.005)
-  # Optional per-world distributions. None keeps the legacy fixed model.
+  # Post-PD torque transport only. A family with no range uses the fixed delay.
+  motor_delay_ms: float = 5.0
   wheel_speed_gain_range: tuple[float, float] | None = None
   leg_delay_steps_range: tuple[int, int] | None = None
   wheel_delay_steps_range: tuple[int, int] | None = None
@@ -178,40 +170,7 @@ class WheelLegPDAction(ActionTerm):
     self._vel_target = torch.zeros_like(self._raw_actions)
     self._torques = torch.zeros_like(self._raw_actions)
 
-    # Action delay FIFO (physics substeps, same convention as Fudan).
-    self._delay_enabled = bool(cfg.randomize_action_delay)
-    if self._delay_enabled:
-      dt = float(env.physics_dt)
-      lo_ms, hi_ms = cfg.delay_ms_range
-      max_steps = int(torch.tensor(hi_ms / 1000.0 / dt).ceil().item())
-      min_steps = float(lo_ms / 1000.0 / dt)
-      max_f = float(hi_ms / 1000.0 / dt)
-      lag = torch.rand(self.num_envs, device=self.device) * (max_f - min_steps) + min_steps
-      self._delay_idx = torch.round(lag).long().clamp(0, max_steps)
-      self._action_fifo = torch.zeros(
-          self.num_envs, max_steps + 1, self._dim, device=self.device
-      )
-    else:
-      self._delay_idx = torch.zeros(
-          self.num_envs, dtype=torch.long, device=self.device
-      )
-      self._action_fifo = None
-
-    # --- First-order motor response + torque-command delay. ---
-    self._physics_dt = float(env.physics_dt)
-    self._motor_tau = float(cfg.motor_tau)
-    self._motor_alpha = (
-        1.0 - math.exp(-self._physics_dt / self._motor_tau)
-        if self._motor_tau > 0.0
-        else 1.0
-    )
-    # Retain the legacy fixed lag only for standalone PPO configurations.
-    self._motor_torque = torch.zeros_like(self._raw_actions) if self._motor_tau > 0 else None
-    motor_delay_steps = (
-        int(round(cfg.motor_delay_ms / 1000.0 / self._physics_dt))
-        if cfg.motor_delay_ms > 0.0
-        else 0
-    )
+    motor_delay_steps = round(cfg.motor_delay_ms / 1000.0 / env.physics_dt)
     self._motor_delay_steps = max(0, motor_delay_steps)
     self._motor_lag = None
     if cfg.leg_delay_steps_range is not None or cfg.wheel_delay_steps_range is not None:
@@ -325,16 +284,7 @@ class WheelLegPDAction(ActionTerm):
     self._pos_target, self._vel_target = self._make_targets(actions)
 
   def apply_actions(self) -> None:
-    if self._delay_enabled:
-      # FIFO: index 0 is the newest action; lag=0 uses the current action.
-      self._action_fifo[:, 1:, :].copy_(self._action_fifo[:, :-1, :])
-      self._action_fifo[:, 0, :].copy_(self._raw_actions)
-      gather_idx = self._delay_idx.view(-1, 1, 1).expand(-1, 1, self._dim)
-      actions = torch.gather(self._action_fifo, 1, gather_idx).squeeze(1)
-    else:
-      actions = self._raw_actions
-    self._pos_target, self._vel_target = self._make_targets(actions)
-
+    # process_actions sets targets once; each physics substep uses fresh feedback.
     q = self._entity.data.joint_pos[:, self._joint_ids]
     qd = self._entity.data.joint_vel[:, self._joint_ids]
     tau_cmd = self._kp * (self._pos_target - q) + self._kd * (self._vel_target - qd)
@@ -354,14 +304,8 @@ class WheelLegPDAction(ActionTerm):
       else:
         tau_cmd = self._motor_torque_fifo.gather(1, self._motor_lag).squeeze(1)
 
-    # First-order motor response (exact zero-order-hold discretization).
-    if self._motor_torque is not None:
-      self._motor_torque.add_(self._motor_alpha * (tau_cmd - self._motor_torque))
-      tau = torch.clamp(self._motor_torque, -self._limits, self._limits)
-    else:
-      tau = tau_cmd
-    self._torques[:] = tau
-    self._entity.set_joint_effort_target(tau, joint_ids=self._joint_ids)
+    self._torques.copy_(tau_cmd)
+    self._entity.set_joint_effort_target(tau_cmd, joint_ids=self._joint_ids)
 
   def reset(self, env_ids=None) -> None:
     if env_ids is None:
@@ -371,9 +315,5 @@ class WheelLegPDAction(ActionTerm):
     self._pos_target[env_ids] = self._default_pos[env_ids]
     self._vel_target[env_ids] = 0.0
     self._torques[env_ids] = 0.0
-    if self._motor_torque is not None:
-      self._motor_torque[env_ids] = 0.0
-    if self._action_fifo is not None:
-      self._action_fifo[env_ids] = 0.0
     if self._motor_torque_fifo is not None:
       self._motor_torque_fifo[env_ids] = 0.0

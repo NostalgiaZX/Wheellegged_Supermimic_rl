@@ -122,8 +122,6 @@ class PhysicalState:
   def __init__(self, env):
     self.robot = env.scene['robot']
     self.pd = env.action_manager.get_term(ACTION_NAME)
-    if self.pd.cfg.motor_tau > 0 or self.pd.cfg.randomize_action_delay:
-      raise ValueError('World model requires pure post-PD delay without other actuator memory')
     names = tuple(self.robot.joint_names)
     if len(names) != 18 or tuple(self.pd.joint_names) != ACTION_JOINT_NAMES:
       raise ValueError('Expected 18 hinges and the six parallel actuators in policy order')

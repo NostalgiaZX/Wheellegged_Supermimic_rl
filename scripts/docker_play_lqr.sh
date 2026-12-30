@@ -10,7 +10,12 @@ replace="${LQR_KILL_PORT:-${PLAY_KILL_PORT:-1}}"
 record_dir="$repo/lqr_recordings"
 mkdir -p "$record_dir"
 [[ -w "$record_dir" && -x "$record_dir" ]] || { echo "Recording directory is not writable: $record_dir" >&2; exit 1; }
-[[ -f "$params/national_gold.h" ]] || { echo 'Missing sibling firmware checkout' >&2; exit 1; }
+gain_mount=()
+if [[ -f "$params/national_gold.h" ]]; then
+  gain_mount=(-v "$params:/w/Wheel-Legged-Robot-2026/app/chassis_parameter:ro")
+else
+  echo '[lqr] No live controller gain file; NPZ playback is still available.' >&2
+fi
 mode=()
 if [[ ${LQR_DETACH:-0} == 1 ]]; then mode=(-d); fi
 # Match the host port (not the internal 8082). Never stop a container on
@@ -42,6 +47,6 @@ exec docker run "${mode[@]}" --rm --init --name "wheelleg-lqr-$port" -e PYTHONDO
   -p "127.0.0.1:$port:8082" \
   -v "$repo:/w/wheellegged_supermimic_rl:ro" \
   --mount "type=bind,source=$record_dir,target=/recordings" \
-  -v "$params:/w/Wheel-Legged-Robot-2026/app/chassis_parameter:ro" \
+  "${gain_mount[@]}" \
   -w /w/wheellegged_supermimic_rl --entrypoint python wheellegged-supermimic-rl:latest \
   scripts/play_lqr.py --host 0.0.0.0 --port 8082 --record-dir /recordings "$@"

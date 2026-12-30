@@ -38,12 +38,11 @@ def _configure_training_randomization(cfg):
   motor.randomize_default_pos = True
   motor.default_pos_range = (-0.03, 0.03)  # rad
 
-  # Pre-PD action delay is off. Post-PD torque delay is shared by all 6 motors.
+  # Post-PD transport delays are independent per world and motor family.
   motor.randomize_action_delay = False
   motor.delay_ms_range = (0.0, 10.0)  # inactive unless action delay is enabled
-  motor.motor_delay_steps_range = (1, 3)  # inclusive: 2.5, 5 or 7.5 ms at 400 Hz
-  motor.leg_tau_ms_range = (1.5, 3.5)
-  motor.wheel_tau_ms_range = (2.5, 5.0)
+  motor.leg_delay_steps_range = (1, 3)    # inclusive: 2.5, 5 or 7.5 ms at 400 Hz
+  motor.wheel_delay_steps_range = (1, 3)
 
   # Independent uniform sensor noise per frame, before observation scaling.
   actor = cfg.observations['actor']
@@ -107,6 +106,8 @@ def configure_simulation(cfg, *, training=False):
   # With refsafe, positive connect time constants are at least 2 * dt.
   cfg.sim.mujoco.timestep = 0.0025
   cfg.decimation = 4
+  # Two-stage training and its folded Play mode use pure transport delay only.
+  cfg.actions[ACTION_NAME].motor_tau = 0.0
   cfg.scene.entities["robot"].spec_fn = _training_spec
   # Custom DR events must declare their writable fields before graph capture.
   # Otherwise multiple worlds write to a shared, expanded (stride-zero) tensor.

@@ -1,8 +1,8 @@
 """Differentiable LQR trajectory warmup for the standard wheel-leg PPO policy.
 
-The learned model predicts the next PPO sensor frame and base state from the
-same history the policy sees, conditioned on the action and privileged DR
-parameters. Only real, non-terminal transitions train the world model. Imagined
+The dynamics model predicts physical state from state, policy action and DR.
+Noisy observation history belongs to the actor, not to the dynamics model.
+Only real, non-terminal transitions train the world model. Imagined
 rollouts optimize the policy mean; they never populate PPO's rollout storage.
 """
 from __future__ import annotations
@@ -89,44 +89,82 @@ def list_motions(source: str | Path) -> list[Path]:
 
 
 class WarmupWorldModel(nn.Module):
-  """One control-step residual model over PPO proprioception, vx/vy/vz and z."""
+  """One 10 ms transition f_theta(s, a, zeta); history and commands stay outside."""
 
-  def __init__(self, context_dim: int) -> None:
+  def __init__(self, state_dim: int, context_dim: int) -> None:
     super().__init__()
     self.net = nn.Sequential(
-        nn.Linear(125 + 4 + context_dim + 6, 384), nn.ELU(),
-        nn.Linear(384, 256), nn.ELU(), nn.Linear(256, 20),
+        nn.Linear(state_dim + 6 + context_dim, 384), nn.ELU(),
+        nn.Linear(384, 384), nn.ELU(), nn.Linear(384, 256), nn.ELU(),
+        nn.Linear(256, state_dim),
     )
     nn.init.zeros_(self.net[-1].weight)
     nn.init.zeros_(self.net[-1].bias)
 
-  @staticmethod
-  def state(history, base):
-    frame = history[:, -1]
-    return torch.cat((frame[:, :6], frame[:, 9:19], base), dim=-1)
-
-  def forward(self, history, base, context, action):
-    features = torch.cat((history.flatten(1), base, context, action), dim=-1)
-    return self.state(history, base) + self.net(features)
+  def forward(self, state, action, zeta):
+    delta = self.net(torch.cat((state, action, zeta), dim=-1))
+    # Rigid-body state is residual; the whole queue is replaced within four
+    # physics substeps, so predict pending commands directly, not as increments.
+    body = state[:, :49] + delta[:, :49]
+    quat = F.normalize(body[:, 3:7], dim=1)
+    return torch.cat((body[:, :3], quat, body[:, 7:], delta[:, 49:].tanh()), dim=1)
 
   @staticmethod
   def advance(history, prediction, action, command):
     # The PPO frame is [ang, gravity, scaled command, q_rel, qvel, action].
     frame = torch.cat((prediction[:, :6], command, prediction[:, 6:16], action), dim=-1)
-    return torch.cat((history[:, 1:], frame.unsqueeze(1)), dim=1), prediction[:, 16:]
+    return torch.cat((history[:, 1:], frame.unsqueeze(1)), dim=1)
 
 
-def _base_state(env, obs):
-  base_z = env.scene["robot"].data.root_link_pos_w[:, 2] - env.scene.env_origins[:, 2]
-  return torch.cat((obs["critic"][:, :3], (10.0 * base_z).unsqueeze(1)), dim=1)
+class PhysicalState:
+  """Noiseless floating base, all 18 hinges and the pending PD torque FIFO."""
 
+  def __init__(self, env):
+    self.robot = env.scene['robot']
+    self.pd = env.action_manager.get_term(ACTION_NAME)
+    if self.pd.cfg.motor_tau > 0 or self.pd.cfg.randomize_action_delay:
+      raise ValueError('World model requires pure post-PD delay without other actuator memory')
+    names = tuple(self.robot.joint_names)
+    if len(names) != 18 or tuple(self.pd.joint_names) != ACTION_JOINT_NAMES:
+      raise ValueError('Expected 18 hinges and the six parallel actuators in policy order')
+    order = (*ACTION_JOINT_NAMES, *(name for name in names if name not in ACTION_JOINT_NAMES))
+    self.indices = torch.tensor([names.index(name) for name in order], device=env.device)
+    self.origins = env.scene.env_origins
+    # Reduce the scale of unbounded wheel angles without discarding their phase.
+    self.q_scale = self.origins.new_tensor([
+        0.01 if name.startswith('usher') or 'wheel' in name else 1. for name in order])
+    self.position_scale = self.origins.new_tensor([0.1, 0.1, 10.])
 
-def _snapshot(env, obs):
-  # PPO's privileged tail is [base mass, COM, default pose, friction, restitution].
-  return (
-      obs["actor"].detach().clone(), _base_state(env, obs).detach().clone(),
-      obs["critic"][:, 129:].detach().clone(),
-  )
+  @torch.no_grad()
+  def read(self):
+    data = self.robot.data
+    return torch.cat((
+        (data.root_link_pos_w - self.origins) * self.position_scale,
+        data.root_link_quat_w, data.joint_pos[:, self.indices] * self.q_scale,
+        data.root_link_lin_vel_b * 2., data.root_link_ang_vel_b * 0.25,
+        data.joint_vel[:, self.indices] * 0.05, self.pd.pending_torques(),
+    ), dim=1)
+
+  @staticmethod
+  def tracking(state, default_q):
+    """Project physical state onto the existing 20-D tracking/critic convention."""
+    # R(q)^T [0, 0, -1] for a normalized wxyz quaternion.
+    w, x, y, z = state[:, 3:7].unbind(1)
+    gravity = torch.stack((2*(w*y - x*z), -2*(w*x + y*z), 2*(x*x + y*y) - 1), dim=1)
+    return torch.cat((state[:, 28:31], gravity, state[:, [7, 8, 10, 11]] - default_q,
+                      state[:, 31:37], state[:, 25:28], state[:, 2:3]), dim=1)
+
+  @torch.no_grad()
+  def parameters(self, env, critic_dr):
+    # One independent multiplier per robot body scales its mass and inertia
+    # together. Use actual post-DR mass, not the centered pre-scale critic mass.
+    model = env.sim.model
+    ids = self.robot.indexing.body_ids
+    base = ids[self.robot.body_names.index('base_Link_del')]
+    nominal = env.sim.get_default_field('body_inertia').to(env.device)[ids, 0]
+    ratios = model.body_inertia[:, ids, 0] / nominal - 1.
+    mass = model.body_mass[:, base].reshape(-1, 1) / env.sim.mj_model.body('robot/base_Link_del').mass[0] - 1.
+    return torch.cat((mass, critic_dr[:, 1:], ratios, self.pd.motor_dr_context()), dim=1)
 
 
 def _tracking_loss(prediction, target, default_q, action):
@@ -245,18 +283,19 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
   obs, _ = env.reset()
   actor = runner.alg.get_policy()
   actor.train()
-  h, base, dr = _snapshot(raw, obs)
+  physical = PhysicalState(raw)
+  h, state = obs['actor'].detach().clone(), physical.read()
   if h.shape[1:] != (5, 25) or obs["critic"].shape[-1] != 141:
     raise ValueError("Reference warmup requires the PPO (5,25) actor and 141-D critic layout")
 
-  # Motor DR is sampled once per world, not per episode. Look up replay rows
-  # by world ID instead of duplicating the same constants in every replay slot.
-  motor_dr = raw.action_manager.get_term(ACTION_NAME).motor_dr_context().detach()
-  if motor_dr.shape != (n, 19) or not torch.isfinite(motor_dr).all():
-    raise ValueError('Expected 19 finite motor parameters per environment')
-  model = WarmupWorldModel(dr.shape[-1] + motor_dr.shape[-1]).to(h.device)
-  print(f'[INFO] World model: {model.net[0].in_features} inputs '
-        f'(DR: {dr.shape[-1]} physical + {motor_dr.shape[-1]} motor), 20 state outputs')
+  # Both sets of parameters are fixed per world throughout the replay window.
+  dr = obs['critic'][:, 129:].detach().clone()
+  zeta = physical.parameters(raw, dr)
+  if zeta.shape != (n, 49) or not torch.isfinite(zeta).all():
+    raise ValueError('Expected 49 finite dynamics parameters per environment')
+  model = WarmupWorldModel(state.shape[-1], zeta.shape[-1]).to(h.device)
+  print(f'[INFO] World model: state={state.shape[-1]}, action=6, zeta={zeta.shape[-1]} '
+        f'-> next state={state.shape[-1]}')
   mimic = MimicValue(dr.shape[-1]).to(h.device)
   mimic_opt = torch.optim.Adam(mimic.parameters(), lr=2e-4)
   real_value = RealValueWarmup(runner)
@@ -277,7 +316,7 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
   default_q = robot.data.default_joint_pos[:, leg_ids]
   replay_slots = 16
   replay = [x.new_empty((replay_slots * n, *x.shape[1:])) for x in (
-      h, base, dr, h.new_zeros((n, 6)), h.new_zeros((n, 20)),
+      h, state, h.new_zeros((n, 6)), state,
       frame, last_frame,
       torch.zeros(n, dtype=torch.bool, device=h.device),
   )]
@@ -292,9 +331,8 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
       reset = dones.reshape(-1).bool() | (next_frame == last_frame)
       # Bootstrap timeouts/clip truncations from the pre-reset successor only.
       real_value.append(features, reward, obs, raw.reset_terminated, reset)
-      next_h, next_base, next_dr = _snapshot(raw, obs)
-      next_state = model.state(next_h, next_base)
-      fields = (h, base, dr, action, next_state)
+      next_state = physical.read()  # before any manual reset, including clip ends
+      fields = (h, state, action, next_state)
       valid = ~dones.reshape(-1).bool()
       for x in fields:
         valid &= torch.isfinite(x).flatten(1).all(1)
@@ -306,9 +344,10 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
       if reset_ids.numel():
         pick(reset_ids)
         obs, _ = raw.reset(env_ids=reset_ids)
-        h, base, dr = _snapshot(raw, obs)
+        state = physical.read()
       else:
-        h, base, dr = next_h, next_base, next_dr
+        state = next_state
+      h = obs['actor'].detach().clone()
 
     real_value.update(final=step + 1 == steps)
     available = min(step + 1, replay_slots) * n
@@ -316,18 +355,18 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
     ids = ids[replay[-1][ids]]
     if ids.numel() == 0:
       continue
-    hist, root, ctx, policy_action, sim_next_state, ref_frame, ref_end = (x[ids] for x in replay[:-1])
+    hist, start_state, policy_action, sim_next_state, ref_frame, ref_end = (x[ids] for x in replay[:-1])
     world_ids = ids % n
-    model_ctx = torch.cat((ctx, motor_dr[world_ids]), dim=1)
+    model_ctx, ctx, defaults = zeta[world_ids], dr[world_ids], default_q[world_ids]
     # The simulator was driven by this pre-PD action, not by the LQR torque.
-    model_loss = F.smooth_l1_loss(model(hist, root, model_ctx, policy_action), sim_next_state)
+    model_loss = F.smooth_l1_loss(model(start_state, policy_action, model_ctx), sim_next_state)
     model_opt.zero_grad(set_to_none=True)
     model_loss.backward()
     nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     model_opt.step()
 
     # Keep the encoder's supervised update separate from both value losses.
-    encoder_loss = F.mse_loss(actor.encode(hist), root[:, :3])
+    encoder_loss = F.mse_loss(actor.encode(hist), start_state[:, 25:28])
     encoder_opt.zero_grad(set_to_none=True)
     encoder_loss.backward()
     nn.utils.clip_grad_norm_(actor.encoder.parameters(), 0.1)
@@ -341,7 +380,8 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
     inputs, rewards, continuation, masks = [], [], [], []
     alive = torch.ones_like(ref_frame, dtype=hist.dtype)
     ret = torch.zeros_like(alive)
-    features = mimic.features(model.state(hist, root), reference_state[ref_frame],
+    imagined = start_state
+    features = mimic.features(physical.tracking(imagined, defaults), reference_state[ref_frame],
                               hist, ctx, ref_end - ref_frame, raw.step_dt)
     inputs.append(features.detach())
     for offset in range(1, HORIZON + 1):
@@ -349,9 +389,10 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
       valid = next_frame <= ref_end
       index = torch.minimum(next_frame, ref_end)
       mean = actor({"actor": hist}).clamp(-limit, limit)
-      predicted = model(hist, root, model_ctx, mean)
-      hist, root = model.advance(hist, predicted, mean, scaled_commands[index])
-      error = _tracking_loss(predicted, reference_state[index], default_q[world_ids], mean)
+      imagined = model(imagined, mean, model_ctx)
+      predicted = physical.tracking(imagined, defaults)
+      hist = model.advance(hist, predicted, mean, scaled_commands[index])
+      error = _tracking_loss(predicted, reference_state[index], defaults, mean)
       # Positive bounded reward: a failure can't improve return by ending costs.
       imitation = torch.where(valid, raw.step_dt / (1.0 + error), 0.)
       ret = ret + gamma**(offset - 1) * alive * imitation

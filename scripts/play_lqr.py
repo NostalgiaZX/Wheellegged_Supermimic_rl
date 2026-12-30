@@ -36,7 +36,8 @@ def main():
     if not 0.10 <= a.height <= 0.25 or not np.isfinite(rates).all() or min(rates) < 0:
         p.error("height must be 0.10–0.25 m and rates finite and nonnegative")
     dt = 0.005
-    K = gains(a.gain)
+    replay_only = a.gain == DEFAULT_GAIN and not a.gain.is_file()
+    K = None if replay_only else gains(a.gain)
     m, d, qa, da, pairs = setup(a.height, dt, prone=True)
     folded_pose = d.qpos.copy()
     rng = np.random.default_rng(a.startup_seed)
@@ -81,6 +82,10 @@ def main():
         live = server.gui.add_button("结束回放，返回驾驶")
         notice = server.gui.add_html("可先开启录制，再点击开始起身。")
     record.on_click(lambda _: actions.put(("record", None)))
+    if replay_only:
+        button.disabled = start.disabled = record.disabled = True
+        live.label = "结束回放"
+        notice.content = "仅回放模式：未加载驾驶增益。请输入项目内的 NPZ 路径。"
     play.on_click(lambda _: actions.put(("play", path_box.value.strip())))
     live.on_click(lambda _: actions.put(("live", None)))
     rows = None
@@ -114,6 +119,8 @@ def main():
             try:
                 while True:
                     action, value = actions.get_nowait()
+                    if replay_only and action not in ("play", "live"):
+                        continue
                     if action == "reset":
                         if rows is not None or replay is not None:
                             notice.content = "请先停止并保存录制，或结束回放，再复位。"
@@ -171,7 +178,7 @@ def main():
                     elif action == "live" and replay is not None:
                         replay = None
                         keys.reset(height)
-                        notice.content = "已返回录制回放前的驾驶现场。"
+                        notice.content = "已结束回放。" if replay_only else "已返回录制回放前的驾驶现场。"
             except Empty:
                 pass
             except Exception as exc:
@@ -254,7 +261,7 @@ def main():
                 if failed and startup.phase == Phase.READY:
                     status = "FALLEN — reset to continue"
                 if waiting:
-                    status = "已暂停 · 等待开始起身"
+                    status = "仅回放 · 等待选择 NPZ" if replay_only else "已暂停 · 等待开始起身"
                 info.content = (
                     f"<b>{status}</b> · t={d.time:.1f}s<br>"
                     f"Command: vx={vx:+.2f} m/s, wz={wz:+.2f} rad/s, height={height:.3f} m<br>"

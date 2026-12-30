@@ -79,9 +79,8 @@ class WheelLegPDActionCfg(ActionTermCfg):
   motor_delay_ms: float = 5.0      # milliseconds (~1 physics step at dt=0.005)
   # Optional per-world distributions. None keeps the legacy fixed model.
   wheel_speed_gain_range: tuple[float, float] | None = None
-  motor_delay_steps_range: tuple[int, int] | None = None
-  leg_tau_ms_range: tuple[float, float] | None = None
-  wheel_tau_ms_range: tuple[float, float] | None = None
+  leg_delay_steps_range: tuple[int, int] | None = None
+  wheel_delay_steps_range: tuple[int, int] | None = None
 
   def build(self, env) -> "WheelLegPDAction":
     return WheelLegPDAction(self, env)
@@ -206,20 +205,8 @@ class WheelLegPDAction(ActionTerm):
         if self._motor_tau > 0.0
         else 1.0
     )
-    self._motor_tau_ms = None
-    if cfg.leg_tau_ms_range is not None or cfg.wheel_tau_ms_range is not None:
-      if self._motor_tau <= 0:
-        raise ValueError('Randomized response requires the first-order motor model')
-      self._motor_tau_ms = self._raw_actions.new_full(self._raw_actions.shape, self._motor_tau * 1000)
-      for indices, bounds in ((leg_idx, cfg.leg_tau_ms_range), (wheel_idx, cfg.wheel_tau_ms_range)):
-        if bounds is not None:
-          lo, hi = bounds
-          if not 0 < lo <= hi:
-            raise ValueError('Expected a positive motor time constant range')
-          # One time constant per motor family per world, shared left/right.
-          self._motor_tau_ms[:, indices] = self._raw_actions.new_empty((self.num_envs, 1)).uniform_(lo, hi)
-      self._motor_alpha = -torch.expm1(-1000.0 * self._physics_dt / self._motor_tau_ms)
-    self._motor_torque = torch.zeros_like(self._raw_actions)
+    # Retain the legacy fixed lag only for standalone PPO configurations.
+    self._motor_torque = torch.zeros_like(self._raw_actions) if self._motor_tau > 0 else None
     motor_delay_steps = (
         int(round(cfg.motor_delay_ms / 1000.0 / self._physics_dt))
         if cfg.motor_delay_ms > 0.0
@@ -227,12 +214,18 @@ class WheelLegPDAction(ActionTerm):
     )
     self._motor_delay_steps = max(0, motor_delay_steps)
     self._motor_lag = None
-    if cfg.motor_delay_steps_range is not None:
-      lo, hi = cfg.motor_delay_steps_range
-      if not 0 <= lo <= hi:
-        raise ValueError('Expected nonnegative motor delay steps')
-      self._motor_delay_steps = hi  # FIFO capacity, not the sampled delay.
-      self._motor_lag = torch.randint(lo, hi + 1, (self.num_envs, 1, 1), device=self.device)
+    if cfg.leg_delay_steps_range is not None or cfg.wheel_delay_steps_range is not None:
+      fixed = (self._motor_delay_steps, self._motor_delay_steps)
+      self._motor_delay_steps = 0
+      self._motor_lag = torch.empty((self.num_envs, 1, self._dim), dtype=torch.long, device=self.device)
+      for indices, bounds in ((leg_idx, cfg.leg_delay_steps_range),
+                              (wheel_idx, cfg.wheel_delay_steps_range)):
+        lo, hi = fixed if bounds is None else bounds
+        if not 0 <= lo <= hi:
+          raise ValueError('Expected nonnegative motor delay steps')
+        self._motor_delay_steps = max(self._motor_delay_steps, hi)
+        # Independent draw per family and world; left and right share the bus.
+        self._motor_lag[:, 0, indices] = torch.randint(lo, hi + 1, (self.num_envs, 1), device=self.device)
     if self._motor_delay_steps > 0:
       self._motor_torque_fifo = torch.zeros(
           self.num_envs, self._motor_delay_steps + 1, self._dim,
@@ -278,26 +271,23 @@ class WheelLegPDAction(ActionTerm):
     return self._torques
 
   def motor_dr_context(self) -> torch.Tensor:
-    """19 fixed per-world motor features for the training-only dynamics model.
-
-    Gains and torque factors are fractional deviations from nominal. Time
-    constants and transport lag are in physics steps, not seconds. A disabled
-    lag or instantaneous motor is represented by zero.
-    """
+    """18 fixed features: relative gains/scales, then leg and wheel lags in substeps."""
     legs, wheels = self._leg_idx, self._wheel_idx
-    tau_ms = self._motor_tau_ms
-    if tau_ms is None:
-      tau_ms = self._kp.new_full((self.num_envs, 2), max(0., self._motor_tau) * 1000.)
-    else:
-      tau_ms = torch.cat((tau_ms[:, legs[:1]], tau_ms[:, wheels[:1]]), dim=1)
-    lag = (self._kp.new_full((self.num_envs, 1), self._motor_delay_steps)
-           if self._motor_lag is None else self._motor_lag[:, :, 0].to(self._kp))
+    lag = (self._kp.new_full((self.num_envs, 2), self._motor_delay_steps)
+           if self._motor_lag is None else
+           self._motor_lag[:, 0, torch.cat((legs[:1], wheels[:1]))].to(self._kp))
     return torch.cat((
         self._kp[:, legs] / self.cfg.leg_kp - 1.,
         self._kd[:, legs] / self.cfg.leg_kd - 1.,
         self._kd[:, wheels] / self.cfg.wheel_kd - 1.,
-        self._torque_scale - 1., tau_ms / (1000. * self._physics_dt), lag,
+        self._torque_scale - 1., lag,
     ), dim=1)
+
+  def pending_torques(self) -> torch.Tensor:
+    """Newest first; the last FIFO slot is overwritten before the next read."""
+    if self._motor_torque_fifo is None:
+      return self._torques[:, :0]
+    return (self._motor_torque_fifo[:, :-1] / self._limits[:, None]).flatten(1)
 
   @property
   def previous_actions(self) -> torch.Tensor:
@@ -362,10 +352,10 @@ class WheelLegPDAction(ActionTerm):
       if self._motor_lag is None:
         tau_cmd = self._motor_torque_fifo[:, self._motor_delay_steps, :]
       else:
-        tau_cmd = self._motor_torque_fifo.gather(1, self._motor_lag.expand(-1, 1, self._dim)).squeeze(1)
+        tau_cmd = self._motor_torque_fifo.gather(1, self._motor_lag).squeeze(1)
 
     # First-order motor response (exact zero-order-hold discretization).
-    if self._motor_tau > 0.0:
+    if self._motor_torque is not None:
       self._motor_torque.add_(self._motor_alpha * (tau_cmd - self._motor_torque))
       tau = torch.clamp(self._motor_torque, -self._limits, self._limits)
     else:
@@ -381,7 +371,8 @@ class WheelLegPDAction(ActionTerm):
     self._pos_target[env_ids] = self._default_pos[env_ids]
     self._vel_target[env_ids] = 0.0
     self._torques[env_ids] = 0.0
-    self._motor_torque[env_ids] = 0.0
+    if self._motor_torque is not None:
+      self._motor_torque[env_ids] = 0.0
     if self._action_fifo is not None:
       self._action_fifo[env_ids] = 0.0
     if self._motor_torque_fifo is not None:

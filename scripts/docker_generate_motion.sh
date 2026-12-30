@@ -43,4 +43,4 @@ docker run --rm --init --network none --user "$(id -u):$(id -g)" \
   -v "$repo:$work:ro" -v "$outputs:$work/motion_generator/outputs:rw" \
   -w "$work" --entrypoint python wheellegged-supermimic-rl:latest \
   -B -m motion_generator "$skill" "${args[@]}" --out "$out"
-echo "[play_lqr] $out/motion.npz"
+echo "[play_ppo] $out/motion.npz"

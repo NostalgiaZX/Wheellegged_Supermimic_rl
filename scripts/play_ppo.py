@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_TASK = "Mjlab-Velocity-Flat-WheelLeg"
 START_HEIGHT = 0.18
 from wheelleg_teleop import KEYS, TeleopState, install_teleop_routes
+from motion_clips import MotionPanel
 
 
 def reset_folded(env, env_ids):
@@ -91,6 +92,7 @@ class WheelLegViserViewer(ViserPlayViewer):
       self._body_state_html = self._server.gui.add_html("")
     self._last_body_update = 0.0
     self._body_env_idx = None
+    self.motion = MotionPanel(self, self.env.unwrapped.command_manager.get_term(COMMAND_NAME))
     self._update_body_state(time.monotonic())
 
   def _wait_for_start(self):
@@ -106,6 +108,11 @@ class WheelLegViserViewer(ViserPlayViewer):
     self._sync_ui_state()
 
   def _handle_custom_action(self, action, payload):
+    if isinstance(payload, tuple) and payload[:1] == ('motion',):
+      self.motion.handle(*payload[1:])
+      return True
+    if self.motion.replay is not None:
+      return True
     if payload == 'start_recovery' and self._folded:
       if self._awaiting_start:
         self.env.unwrapped.command_manager.get_term(COMMAND_NAME).teleop.reset(START_HEIGHT)
@@ -130,30 +137,51 @@ class WheelLegViserViewer(ViserPlayViewer):
     self._stats_steps += 1
 
   def reset_environment(self):
+    if hasattr(self, 'motion'):
+      if self.motion.replay is not None:
+        self.motion.index = 0
+        return
+      self.motion.finish('reset')
     super().reset_environment()
     if getattr(self, '_folded', False):
       self._wait_for_start()
 
   def _handle_gui_reset(self, all_envs):
+    self.motion.finish('gui_reset')
     super()._handle_gui_reset(all_envs)
     if self._folded:
       self._wait_for_start()
 
   def _execute_step(self):
+    if self.motion.replay is not None:
+      return self.motion.advance()
+    self.motion.capture()
     if self._folded and self._awaiting_start:
       self._passive_step()
       return True
     ok = super()._execute_step()
+    if self.motion.rows is not None and (not ok or self.env.unwrapped.reset_buf[self.motion.env_idx].item()):
+      self.motion.finish('episode_end')
     if ok and self._folded and self.env.unwrapped.reset_buf[self._scene.env_idx].item():
       self._wait_for_start()
       return False  # Stop the remaining substeps in this viewer tick.
     return ok
 
   def sync_env_to_viewer(self) -> None:
+    if self.motion.replay is not None:
+      self.motion.render()
+      return
     super().sync_env_to_viewer()
     now = time.monotonic()
     if self._scene.env_idx != self._body_env_idx or now - self._last_body_update >= 0.10:
       self._update_body_state(now)
+
+  def close(self):
+    try:
+      if hasattr(self, 'motion'):
+        self.motion.finish('close')
+    finally:
+      super().close()
 
   def _update_body_state(self, now: float) -> None:
     env = self.env.unwrapped

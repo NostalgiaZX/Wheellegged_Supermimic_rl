@@ -18,7 +18,7 @@ def main():
     p.add_argument('--start', type=float, default=.18)
     p.add_argument('--duration', type=float, default=2.)
     p.add_argument('--population', type=int, default=8)
-    p.add_argument('--iterations', type=int, default=4)
+    p.add_argument('--iterations', type=int, default=20)
     p.add_argument('--refine', type=int, default=4, help='force/hip/wheel spline refinement rounds')
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--out', type=Path, required=True, help='new directory; existing paths are refused')

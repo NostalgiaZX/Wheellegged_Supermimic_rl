@@ -1,4 +1,4 @@
-"""Differentiable LQR trajectory warmup for the standard wheel-leg PPO policy.
+"""Differentiable motion warmup for the standard wheel-leg PPO policy.
 
 The dynamics model predicts physical state from state, policy action and DR.
 Noisy observation history belongs to the actor, not to the dynamics model.
@@ -42,7 +42,7 @@ class MotionReference:
 
       names = labels("joint_names")
       if 'action_joint_names' not in motion or tuple(labels('action_joint_names')) != ACTION_JOINT_NAMES:
-        raise ValueError(f"Expected parallel LQR motor order {ACTION_JOINT_NAMES}; re-record {path}")
+        raise ValueError(f"Expected parallel motor order {ACTION_JOINT_NAMES}; re-record {path}")
       command_names = labels("command_names")
       fps = float(motion["fps"].item())
       pos = motion["root_pos_w"]
@@ -62,7 +62,7 @@ class MotionReference:
                for x, shape in zip(arrays, shapes, strict=True))
         or not np.allclose(np.linalg.norm(quat, axis=1), 1, atol=1e-4)
         or not np.allclose(np.diff(time), 1 / fps, rtol=1e-3, atol=1e-6)):
-      raise ValueError(f"Invalid or unsynchronized LQR trajectory: {path}")
+      raise ValueError(f"Invalid or unsynchronized motion: {path}")
     initial_root = np.concatenate((pos[0], quat[0], lin[0], ang[0]))
     rotation, lin, ang = (torch.as_tensor(x, dtype=torch.float32) for x in (quat, lin, ang))
     gravity = quat_apply_inverse(rotation, lin.new_tensor([0., 0., -1.]).expand_as(lin))
@@ -82,9 +82,9 @@ def list_motions(source: str | Path) -> list[Path]:
   path = Path(source).expanduser().resolve()
   if path.is_file():
     return [path]
-  candidates = sorted(p for p in path.glob("lqr_*.npz") if p.is_file())
+  candidates = sorted(p for p in path.glob("motion*.npz") if p.is_file())
   if not candidates:
-    raise ValueError(f"No LQR recordings found at {path}; pass an LQR NPZ or recording directory")
+    raise ValueError(f"No motion recordings found at {path}; pass a motion NPZ or recording directory")
   return candidates
 
 
@@ -192,7 +192,7 @@ def _reference_resets(raw, references, clip_ids):
   ordered = []
   for i, ref in enumerate(references):
     if set(ref.joint_names) != set(names):
-      raise ValueError(f"LQR clip {i} joint mismatch: {set(ref.joint_names) ^ set(names)}")
+      raise ValueError(f"Motion clip {i} joint mismatch: {set(ref.joint_names) ^ set(names)}")
     ordered.append(ref.initial_joints[:, [ref.joint_names.index(n) for n in names]])
   roots = raw.scene.env_origins.new_tensor(np.stack([ref.initial_root for ref in references]))
   joints = robot.data.default_joint_pos.new_tensor(np.stack(ordered))
@@ -356,7 +356,7 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
     hist, start_state, policy_action, sim_next_state, ref_frame, ref_end = (x[ids] for x in replay[:-1])
     world_ids = ids % n
     model_ctx, ctx, defaults = zeta[world_ids], dr[world_ids], default_q[world_ids]
-    # The simulator was driven by this pre-PD action, not by the LQR torque.
+    # The simulator was driven by this pre-PD policy action.
     model_loss = F.smooth_l1_loss(model(start_state, policy_action, model_ctx), sim_next_state)
     model_opt.zero_grad(set_to_none=True)
     model_loss.backward()
@@ -416,8 +416,8 @@ def _run_warmup(runner, references, steps, log_interval, clip_ids, pending):
                                     gamma, lam, vmax)
     if (step + 1) % log_interval == 0 or step + 1 == steps:
       value_log = 'pending' if real_value.last_loss is None else f'{real_value.last_loss.item():.5f}'
-      print(f"[LQR warmup {step + 1}/{steps}] world_model={model_loss.item():.5f} "
+      print(f"[Motion warmup {step + 1}/{steps}] world_model={model_loss.item():.5f} "
             f"actor={actor_loss.item():.5f} encoder={encoder_loss.item():.5f} "
             f"mimic_critic={mimic_loss.item():.5f} ppo_critic={value_log} "
             f"ppo_value_rollouts={real_value.updates}")
-  print(f"[INFO] LQR sample counts in manifest order: {draws.tolist()}")
+  print(f"[INFO] Motion sample counts in manifest order: {draws.tolist()}")

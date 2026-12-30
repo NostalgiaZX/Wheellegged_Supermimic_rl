@@ -1,4 +1,4 @@
-"""Browser keyboard controls shared by the PPO and LQR players."""
+"""Browser keyboard controls for PPO playback."""
 import http
 import threading
 import time

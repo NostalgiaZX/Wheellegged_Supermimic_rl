@@ -12,12 +12,12 @@ import numpy as np
 import viser
 from mjviser import ViserMujocoScene
 
-from lqr_rollout import ACTION_JOINT_NAMES, RECORD_DIR, XML
+from motion_clips import ACTION_JOINT_NAMES, RECORD_DIR, XML
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--motion-file", type=Path, help="Defaults to the newest parallel LQR clip")
+    parser.add_argument("--motion-file", type=Path, help="Defaults to the newest motion clip")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8081)
     args = parser.parse_args()
@@ -69,7 +69,7 @@ def main() -> None:
     with server.gui.add_folder("Reference pose"):
         server.gui.add_html(
             f"<b>{escape(args.motion_file.name)}</b><br>{frames} frames @ {fps:g} Hz<br>"
-            "Parallel LQR reference. No PD, policy, or physics stepping."
+            "Motion reference. No PD, policy, or physics stepping."
         )
         slider = server.gui.add_slider("Frame", min=0, max=max(1, frames - 1), step=1,
                                        initial_value=0, disabled=frames == 1)

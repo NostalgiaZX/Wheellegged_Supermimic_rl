@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""LQR trajectory warmup followed by shared recovery and velocity PPO."""
+"""Motion warmup followed by shared recovery and velocity PPO."""
 from __future__ import annotations
 
 import argparse
@@ -23,14 +23,14 @@ from tasks.supermimic.mixed_recovery import configure_mixed  # noqa: E402
 from tasks.supermimic.simulation import configure_simulation  # noqa: E402
 from tasks.ppo.env_cfg import COMMAND_NAME  # noqa: E402
 
-LQR_RECORDINGS = Path(__file__).resolve().parents[1] / "lqr_recordings"
+MOTION_RECORDINGS = Path(__file__).resolve().parents[1] / "motion_recordings"
 
 
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
   parser.add_argument("--num-envs", type=int, default=64)
-  parser.add_argument("--motion-file", default=str(LQR_RECORDINGS),
-                      help="LQR NPZ, or a directory of LQR clips sampled per environment and reset")
+  parser.add_argument("--motion-file", default=str(MOTION_RECORDINGS),
+                      help="Motion NPZ or directory of clips sampled per environment and reset")
   parser.add_argument("--run-name", default="wheelleg-sm")
   parser.add_argument("--max-iterations", type=int, default=4000,
                       help="Reference collection steps plus subsequent PPO updates")
@@ -94,7 +94,7 @@ def main() -> None:
         "real_value_rollout_steps": agent.num_steps_per_env,
         "ppo_updates": ppo_iterations, "command_order": ["vx", "wz", "height"],
     })
-    print(f"[INFO] LQR references: {len(references)} clip(s), independently sampled per environment")
+    print(f"[INFO] Motion references: {len(references)} clip(s), independently sampled per environment")
   print(f"[INFO] {task}; envs={args.num_envs}; logs={log_dir}; "
         f"warmup_steps={args.stage_switch_iter}, ppo_updates={ppo_iterations}")
 

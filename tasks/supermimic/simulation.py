@@ -53,7 +53,7 @@ def _configure_training_randomization(cfg):
   }.items():
     actor.terms[name].noise = UniformNoiseCfg(n_min=-amplitude, n_max=amplitude)
 
-  # Task sampling, separate from sensor noise. Also bounds the LQR references.
+  # Task sampling, separate from sensor noise. Also bounds the motion references.
   cmd = cfg.commands[COMMAND_NAME]
   cmd.lin_vel_x_range = (-4.0, 4.0)
   cmd.ang_vel_z_range = (-4.0, 4.0)

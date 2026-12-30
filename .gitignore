@@ -4,9 +4,12 @@ wandb/
 MUJOCO_LOG.TXT
 *.log
 
-# Generated LQR rollout datasets and interactive recordings
-/lqr_trials/
-/lqr_recordings/
+# Motion recordings and generated reference clips
+/motion_recordings/
+/motion_generator/outputs/
+/resources/motions/*.npz
+motion.npz
+motion_*.npz
 
 # Model checkpoints / exported policies
 *.pt

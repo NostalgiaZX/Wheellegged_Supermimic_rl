@@ -1,1 +1,1 @@
-"""World-model LQR trajectory warmup for the shared PPO task."""
+"""World-model motion warmup for the shared PPO task."""

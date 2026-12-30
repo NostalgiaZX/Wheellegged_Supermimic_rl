@@ -1,4 +1,4 @@
-"""Virtual-work control of a parallel wheel-leg pair. No LQR or gain files."""
+"""Virtual-work control of a parallel wheel-leg pair using the XML model."""
 import mujoco as mj
 import numpy as np
 from pathlib import Path
